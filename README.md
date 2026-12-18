@@ -1,6 +1,6 @@
 # Test-fix agent
 
-A small Python agent for fixing a failing Jest or Vitest test in a React or Next.js task. It copies the task into `runs/<task_id>/workspace`, runs the tests there, asks an OpenAI-compatible model for strict JSON edits, and retries up to three times. It does not use a browser, Docker, LangChain, or CrewAI.
+A Python agent for generating and fixing Jest or Vitest tests in React or Next.js tasks. It copies the task into `runs/<task_id>/workspace` and uses an OpenAI-compatible model for bounded edits. It does not use a browser, Docker, LangChain, or CrewAI.
 
 ## Environment setup (PowerShell, Windows)
 
@@ -42,6 +42,24 @@ Run the agent from the `test-fix-agent` directory:
 
 (Inside an activated venv, `python agent.py --task tasks/task_001` works the same way.)
 
+## Generate tests from intended behavior
+
+Supply a specification describing what users should observe. The agent creates up to three new test files in the copied workspace and runs the suite.
+
+```powershell
+python agent.py --task tasks/task_001 --generate-tests --spec "Clicking Increment increases the count by one."
+```
+
+To also repair application code when the generated tests fail, add `--fix-generated`.
+
+```powershell
+python agent.py --task tasks/task_001 --generate-tests --spec "Clicking Increment increases the count by one." --fix-generated
+```
+
+Each run needs a fresh `runs/<task_id>/workspace`. Preserve or move the previous run before rerunning the same task. Install the task dependencies beforehand or explicitly pass `--allow-install`.
+
+The repair mode only permits edits to selected application files. Existing and generated tests remain fixed, including their assertions. Generation can reject skipped, focused, and obvious unconditional tests. Review generated tests against the specification before relying on them. Static checks cannot guarantee that every assertion captures the intended behavior or that a source change is correct.
+
 The optional `--allow-install` flag permits `npm install` in the copied workspace when it has no `node_modules` directory. It is off by default. The agent does not install packages in the original task directory.
 
 ## Using OpenRouter
@@ -52,9 +70,12 @@ OpenRouter exposes an OpenAI-compatible API, so only the `.env` values change. `
 OPENAI_API_KEY=sk-or-v1-...your-openrouter-key...
 OPENAI_BASE_URL=https://openrouter.ai/api/v1
 MODEL=z-ai/glm-5.3:free
+MODEL_FALLBACKS=google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,recursive/flint-v1.1:free,liquid/lfm-3-1.7b:free
 ```
 
-Use the exact model slug from <https://openrouter.ai/models>. The model must advertise `response_format` support (JSON-object output), since the agent requests strict JSON. Verified free options with JSON mode: `z-ai/glm-5.3:free` (primary), `google/gemma-4-31b-it:free` (backup), `google/gemma-4-26b-a4b-it:free`, and `nvidia/nemotron-3.5-super-vl:free`. Free variants are limited to about 20 requests/minute and 50 requests/day (1000/day after buying at least $10 in credits); the agent uses at most 3 model calls per run. Get a key at <https://openrouter.ai/keys>. Only the values in `.env` need to change; `ARC_OPENAI_API_MODE=chat_completions` stays the same.
+Transient model failures (connection errors, timeouts, 429, and 5xx responses) are retried by trying every configured model in order, waiting 5 seconds and then 15 seconds between full passes (honoring `Retry-After`, capped at 30 seconds per wait and 60 seconds of total retry wait). A model that returns empty content or JSON that fails schema validation is skipped on later passes. Authentication, bad-request, and model-not-found errors are not retried or switched. When every model fails, the run stops with a clear error and a trace.
+
+Use the exact model slug from <https://openrouter.ai/models>. The model must advertise `response_format` support (JSON-object output), since the agent requests strict JSON. Verified free options with JSON mode: `z-ai/glm-5.3:free` (primary), `google/gemma-4-31b-it:free`, `google/gemma-4-26b-a4b-it:free`, and two smaller last-resort fallbacks, `recursive/flint-v1.1:free` and `liquid/lfm-3-1.7b:free` (verified live end-to-end, but slower). Free endpoints can also return transient `429` provider errors from overloaded shared pools; when every model fails, the run stops with a clear error and a trace. Free variants are limited to about 20 requests/minute and 50 requests/day (1000/day after buying at least $10 in credits); the agent uses at most 4 successful model responses per run (1 generation + up to 3 repairs). Get a key at <https://openrouter.ai/keys>. Only the values in `.env` need to change; `ARC_OPENAI_API_MODE=chat_completions` stays the same.
 
 ## Add a task
 
@@ -62,7 +83,8 @@ Create a new directory under `tasks/` containing a `package.json` and your React
 
 ## Safety limits
 
-- At most three model repair attempts, with a 180-second command timeout and a 300-second model timeout.
+- At most three model repair attempts and one generation request, with a 180-second command timeout and a 300-second model timeout. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per request.
+- In repair mode, test files are supplied as read-only context; the model may edit only application source files, so test assertions and configuration remain unchanged.
 - A 120,000-token combined input and output budget; the run stops if observed usage exceeds it.
 - Model edits must target supplied files and replace an exact, unique text segment. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it.
 - `.env` files, lockfiles, `node_modules`, `.git`, and `.next` are excluded or protected. API keys are never included in prompts and are redacted from trace and console output.

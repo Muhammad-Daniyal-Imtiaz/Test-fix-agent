@@ -19,6 +19,7 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
 )
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def redact(value: Any, secrets: tuple[str, ...] = ()) -> Any:
@@ -96,3 +97,7 @@ class EventLogger:
 
         color = Fore.GREEN if stage == "SUCCESS" else Fore.RED if stage == "FAILED" else Fore.CYAN
         print(f"{color}[{stage}]{Style.RESET_ALL} {safe_event['message']}")
+        if stage == "FAILED" and safe_event.get("error"):
+            detail = " ".join(_ANSI_ESCAPE.sub("", str(safe_event["error"])).split())
+            if detail:
+                print(f"  {detail[:400]}")

@@ -28,6 +28,44 @@ FORBIDDEN_NAMES = {
 SOURCE_SUFFIXES = {".js", ".jsx", ".ts", ".tsx"}
 
 
+def is_test_path(path: str) -> bool:
+    parts = Path(path).parts
+    name = Path(path).name.lower()
+    return any(part.lower() in {"__tests__", "test", "tests", "__mocks__"} for part in parts[:-1]) or any(
+        marker in name for marker in (".test.", ".spec.", "_test.", "_spec.")
+    )
+
+
+def create_test_files(root: Path, files: list[dict[str, str]]) -> list[str]:
+    """Create new test files only, after validating the entire batch."""
+    if not 1 <= len(files) <= 3:
+        raise ValueError("Generate between one and three test files")
+    prepared: dict[Path, str] = {}
+    for item in files:
+        rel = item["path"]
+        path = _validate_edit_path(root, rel)
+        if not is_test_path(rel) or path.suffix.lower() not in SOURCE_SUFFIXES:
+            raise ValueError(f"Generated path must be a JS/TS test file: {rel}")
+        if path.exists() or path in prepared:
+            raise ValueError(f"Generated test already exists or is duplicated: {rel}")
+        content = item["content"]
+        if not content.strip() or len(content) > 30000:
+            raise ValueError(f"Invalid generated test size: {rel}")
+        import re
+        if re.search(r"\b(?:it|test|describe)\s*\.\s*(?:skip|only|todo|failing)\b|\b(?:xit|xtest|xdescribe|fit|fdescribe)\s*\(", content):
+            raise ValueError(f"Skipped or focused tests are refused: {rel}")
+        if not re.search(r"\bexpect\s*\(", content):
+            raise ValueError(f"Generated test needs an assertion: {rel}")
+        if re.search(r"\bexpect\s*\(\s*(?:true|false|1|0|null|undefined)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual|toBeTruthy|toBeFalsy)\s*\(", content):
+            raise ValueError(f"Unconditional assertions are refused: {rel}")
+        prepared[path] = content
+    for path, content in prepared.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8", newline="") as output:
+            output.write(content)
+    return [path.relative_to(root.resolve()).as_posix() for path in prepared]
+
+
 def run_command(
     cmd: str,
     cwd: Path,

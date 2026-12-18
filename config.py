@@ -25,6 +25,7 @@ class AgentConfig:
     api_mode: str
     debug: bool
     dotenv_keys: tuple[str, ...]
+    model_fallbacks: tuple[str, ...] = ()
 
 
 def load_config() -> AgentConfig:
@@ -47,16 +48,24 @@ def load_config() -> AgentConfig:
     if api_mode != "chat_completions":
         raise ValueError("ARC_OPENAI_API_MODE must be chat_completions in v1")
 
+    primary_model = os.environ["MODEL"].strip()
+    fallbacks = tuple(
+        name.strip()
+        for name in os.getenv("MODEL_FALLBACKS", "").split(",")
+        if name.strip() and name.strip() != primary_model
+    )
+
     return AgentConfig(
         max_attempts=3,
         command_timeout_seconds=180,
         model_timeout_seconds=300,
         max_total_tokens=120_000,
         workspace_root=PROJECT_ROOT,
-        model=os.environ["MODEL"].strip(),
+        model=primary_model,
         base_url=os.environ["OPENAI_BASE_URL"].strip(),
         api_key=os.environ["OPENAI_API_KEY"].strip(),
         api_mode=api_mode,
         debug=os.getenv("ARC_DEBUG", "").strip().lower() in {"1", "true", "yes"},
         dotenv_keys=dotenv_keys,
+        model_fallbacks=tuple(dict.fromkeys(fallbacks)),
     )

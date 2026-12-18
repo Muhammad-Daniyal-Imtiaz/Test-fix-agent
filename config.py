@@ -1,0 +1,62 @@
+"""Configuration loading for the test-fix agent."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import dotenv_values, load_dotenv
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    max_attempts: int
+    command_timeout_seconds: int
+    model_timeout_seconds: int
+    max_total_tokens: int
+    workspace_root: Path
+    model: str
+    base_url: str
+    api_key: str
+    api_mode: str
+    debug: bool
+    dotenv_keys: tuple[str, ...]
+
+
+def load_config() -> AgentConfig:
+    """Load settings from the project .env without replacing existing env vars."""
+    dotenv_path = PROJECT_ROOT / ".env"
+    dotenv_keys = tuple(key for key in dotenv_values(dotenv_path) if key)
+    load_dotenv(dotenv_path, override=False)
+
+    missing = [
+        key
+        for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "MODEL")
+        if not os.getenv(key, "").strip()
+    ]
+    if missing:
+        raise ValueError(
+            "Missing required environment variables: " + ", ".join(missing)
+        )
+
+    api_mode = os.getenv("ARC_OPENAI_API_MODE", "chat_completions").strip()
+    if api_mode != "chat_completions":
+        raise ValueError("ARC_OPENAI_API_MODE must be chat_completions in v1")
+
+    return AgentConfig(
+        max_attempts=3,
+        command_timeout_seconds=180,
+        model_timeout_seconds=300,
+        max_total_tokens=120_000,
+        workspace_root=PROJECT_ROOT,
+        model=os.environ["MODEL"].strip(),
+        base_url=os.environ["OPENAI_BASE_URL"].strip(),
+        api_key=os.environ["OPENAI_API_KEY"].strip(),
+        api_mode=api_mode,
+        debug=os.getenv("ARC_DEBUG", "").strip().lower() in {"1", "true", "yes"},
+        dotenv_keys=dotenv_keys,
+    )

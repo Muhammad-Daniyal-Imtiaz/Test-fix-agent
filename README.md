@@ -44,6 +44,37 @@ Run the agent from the `test-fix-agent` directory:
 
 ## Generate tests from intended behavior
 
+### Set up a project that has no test runner
+
+From the agent directory, run the following for a React or Next.js npm project.
+Use a specification for one observable behavior.
+
+```powershell
+.\.venv\Scripts\python.exe agent.py --task tasks/Developer-Portfolio `
+  --bootstrap-tests --allow-install --generate-tests `
+  --spec "The navigation displays links to the portfolio sections." --fix-generated
+```
+
+Bootstrap adds pinned Vitest and React Testing Library dependencies, a Vitest
+configuration and a setup file when no Jest or Vitest runner is detected. It
+installs with `npm install --ignore-scripts` when the manifest changes, allowing
+up to 10 minutes for installation. Existing
+runner configuration is preserved. Some applications need additional mocks for
+Next.js, WebGL or external services. Those mocks require project-specific review.
+
+The original task stays unchanged. Each run saves its copied application under
+`runs/<task_id>/workspace` and writes `runs/<task_id>/changes/summary.json` and
+`changes.patch`. The summary lists added, removed and modified files and the
+changed fields in package manifests. The patch contains text diffs where
+available. Installed packages, environment files and databases are excluded.
+Move an existing run before starting another run for the same task.
+
+You can request explicit dependency changes in the copy using repeated
+`--add-dependency NAME@VERSION` and `--remove-dependency NAME` options with
+`--bootstrap-tests --allow-install`. Additions go into devDependencies and
+require an exact version. Review the change report before applying any changes
+to the original project.
+
 Supply a specification describing what users should observe. The agent creates up to three new test files in the copied workspace and runs the suite.
 
 ```powershell
@@ -83,7 +114,7 @@ Create a new directory under `tasks/` containing a `package.json` and your React
 
 ## Safety limits
 
-- At most three model repair attempts and one generation request, with a 180-second command timeout and a 300-second model timeout. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per request.
+- At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout and a 300-second model timeout. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per request.
 - In repair mode, test files are supplied as read-only context; the model may edit only application source files, so test assertions and configuration remain unchanged.
 - A 120,000-token combined input and output budget; the run stops if observed usage exceeds it.
 - Model edits must target supplied files and replace an exact, unique text segment. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it.

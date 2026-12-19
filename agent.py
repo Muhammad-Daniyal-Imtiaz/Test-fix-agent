@@ -17,6 +17,7 @@ from openai import APIConnectionError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field
 
 from config import AgentConfig, load_config
+from bootstrap import bootstrap_tests, snapshot, write_changes
 from logger import EventLogger, redact
 from prompts import GENERATION_PROMPT, SYSTEM_PROMPT, build_generation_prompt, build_user_prompt
 from tools import (SOURCE_SUFFIXES, apply_edits, create_test_files, is_test_path,
@@ -77,6 +78,7 @@ def _application_file(path: str) -> bool:
 
 _TRANSIENT_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504}
 _MODEL_RETRY_DELAYS = (5.0, 15.0)
+_MIN_INSTALL_TIMEOUT_SECONDS = 600
 _MAX_RETRY_AFTER_SECONDS = 30.0
 _MAX_TOTAL_RETRY_SECONDS = 60.0
 
@@ -401,7 +403,7 @@ def _maybe_install(
         return True
     command = "npm install"
     logger.log("INSTALL", "Installing task dependencies because --allow-install was set", command=command)
-    result = run_command(command, workspace, timeout, env=command_env)
+    result = run_command(command, workspace, max(timeout, _MIN_INSTALL_TIMEOUT_SECONDS), env=command_env)
     combined = _failure_text(result, secrets)
     logger.log(
         "INSTALL",
@@ -415,6 +417,9 @@ def _maybe_install(
 
 
 def run_agent(args: argparse.Namespace) -> int:
+    if (args.add_dependency or args.remove_dependency) and not args.bootstrap_tests:
+        print("Dependency changes require --bootstrap-tests.", file=sys.stderr)
+        return 2
     if args.generate_tests and not (args.spec and args.spec.strip()):
         print("--generate-tests requires --spec with intended behavior.", file=sys.stderr)
         return 2
@@ -439,6 +444,41 @@ def run_agent(args: argparse.Namespace) -> int:
         return 1
 
     logger = EventLogger(trace_path, secrets=(config.api_key,))
+    before = snapshot(workspace)
+    try:
+        return _run_workspace(args, config, workspace, logger)
+    finally:
+        try:
+            write_changes(workspace, run_dir / "changes", before, (config.api_key,))
+            logger.log("CHANGES", "Change report saved alongside the workspace")
+        except OSError as exc:
+            logger.log("FAILED", "Could not write change report", error=str(exc))
+
+
+def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Path,
+                   logger: EventLogger) -> int:
+    if args.bootstrap_tests:
+        try:
+            changed = bootstrap_tests(workspace, args.add_dependency, args.remove_dependency)
+            if changed:
+                logger.log("BOOTSTRAP", "Prepared test configuration and dependency changes")
+                if not args.allow_install:
+                    logger.log("FAILED", "Use --allow-install to install the changed dependencies")
+                    return 1
+                command = "npm install --ignore-scripts"
+                result = run_command(command, workspace,
+                                     max(config.command_timeout_seconds, _MIN_INSTALL_TIMEOUT_SECONDS),
+                                     env=_task_command_env(config))
+                if result["exit_code"]:
+                    logger.log("FAILED", "Test setup installation failed", command=command,
+                               exit_code=result["exit_code"],
+                               error=_failure_text(result, (config.api_key,))[-4000:])
+                    return 1
+                logger.log("BOOTSTRAP", "Installed test dependencies", command=command,
+                           exit_code=0, duration_ms=result["duration_ms"])
+        except (ValueError, OSError) as exc:
+            logger.log("FAILED", "Test bootstrap failed", error=str(exc))
+            return 1
     try:
         client = OpenAI(
             api_key=config.api_key,
@@ -579,6 +619,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--generate-tests", action="store_true", help="Create new tests from the supplied specification")
     parser.add_argument("--spec", help="Intended behavior for generated tests")
     parser.add_argument("--fix-generated", action="store_true", help="Repair application code after generating tests")
+    parser.add_argument("--bootstrap-tests", action="store_true", help="Set up missing Vitest infrastructure in the copy")
+    parser.add_argument("--add-dependency", action="append", default=[], metavar="NAME@VERSION",
+                        help="Add an exactly versioned dev dependency in the copy; requires --bootstrap-tests")
+    parser.add_argument("--remove-dependency", action="append", default=[], metavar="NAME",
+                        help="Remove a dependency from the copy; requires --bootstrap-tests")
     parser.add_argument(
         "--allow-install",
         action="store_true",

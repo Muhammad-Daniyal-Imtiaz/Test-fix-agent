@@ -20,8 +20,71 @@ from config import AgentConfig, load_config
 from bootstrap import bootstrap_tests, snapshot, write_changes
 from logger import EventLogger, redact
 from prompts import GENERATION_PROMPT, SYSTEM_PROMPT, build_generation_prompt, build_user_prompt
-from tools import (SOURCE_SUFFIXES, apply_edits, create_test_files, is_test_path,
-                   list_files, pick_relevant_files, read_file, run_command, run_tests)
+from tools import (apply_edits, create_test_files, is_application_source, is_test_path,
+                   list_files, pick_relevant_files, project_summary, read_file, run_command,
+                   run_tests, select_generation_files, validate_test_files)
+
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.IGNORECASE | re.DOTALL)
+
+
+def _extract_json_object(text: str) -> str | None:
+    """Return the first balanced JSON object, ignoring braces inside strings."""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1]
+    return None
+
+
+def _load_json_object(content: str) -> dict[str, Any]:
+    """Parse JSON, tolerating Markdown fences or short prose around one object."""
+    text = content.lstrip("\ufeff").strip()
+    candidates = [text]
+    candidates.extend(match.group(1).strip() for match in _FENCE_RE.finditer(text))
+    embedded = _extract_json_object(text)
+    if embedded:
+        candidates.append(embedded)
+    last_error: Exception | None = None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            data = json.loads(candidate)
+        except ValueError as exc:
+            last_error = exc
+            continue
+        if isinstance(data, dict):
+            return data
+        last_error = ValueError("JSON root must be an object")
+    raise ValueError(f"Response is not a JSON object: {last_error}")
+
+
+def _clean_model_path(path: str) -> str:
+    cleaned = path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
 
 
 class Edit(BaseModel):
@@ -52,28 +115,26 @@ class GenerationResponse(BaseModel):
 
 def _parse_generation_response(completion: Any, content: str) -> GenerationResponse:
     try:
-        return GenerationResponse.model_validate(json.loads(content))
+        response = GenerationResponse.model_validate(_load_json_object(content))
     except ValueError as exc:
         raise _InvalidCompletionError(
             f"Generation response does not match the required JSON schema: {exc}"
         ) from exc
+    for file in response.files:
+        file.path = _clean_model_path(file.path)
+    return response
 
 
 def _parse_model_response(completion: Any, content: str) -> ModelResponse:
     try:
-        return ModelResponse.model_validate(json.loads(content))
+        response = ModelResponse.model_validate(_load_json_object(content))
     except ValueError as exc:
         raise _InvalidCompletionError(
             f"Repair response does not match the required JSON schema: {exc}"
         ) from exc
-
-
-def _application_file(path: str) -> bool:
-    name = Path(path).name.lower()
-    return (Path(path).suffix.lower() in SOURCE_SUFFIXES and not is_test_path(path)
-            and not any(marker in name for marker in (".config.", ".setup.", "setup."))
-            and not name.startswith(("test", "mock", "setup"))
-            and not any(part.lower() in {"scripts", "config", "__mocks__", "fixtures", "__fixtures__"} for part in Path(path).parts[:-1]))
+    for edit in response.edits:
+        edit.path = _clean_model_path(edit.path)
+    return response
 
 
 _TRANSIENT_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504}
@@ -81,6 +142,32 @@ _MODEL_RETRY_DELAYS = (5.0, 15.0)
 _MIN_INSTALL_TIMEOUT_SECONDS = 600
 _MAX_RETRY_AFTER_SECONDS = 30.0
 _MAX_TOTAL_RETRY_SECONDS = 60.0
+
+_TEST_LIBRARY_IMPORT_RE = re.compile(
+    r"""(?:from\s+|require\s*\(\s*|import\s*)['"](?:@testing-library(?:/[^'"]*)?|vitest(?:/[^'"]*)?|@vitest/[^'"]*|jest(?:/[^'"]*)?|@jest/[^'"]*|jsdom(?:/[^'"]*)?)['"]"""
+)
+_TEST_GLOBAL_ASSIGNMENT_RE = re.compile(
+    r"\b(?:global|globalThis|window)\s*\.\s*(?:screen|render|fireEvent|cleanup|expect|test|describe|it|beforeEach|afterEach|jest|vi)\s*=(?!=)"
+)
+_TEST_ENV_DETECTION_RE = re.compile(
+    r"\bprocess\.env\.(?:VITEST|JEST_WORKER_ID)\b"
+    r"|\bprocess\.env\.NODE_ENV\s*===?\s*['\"]test['\"]"
+    r"|['\"]test['\"]\s*===?\s*process\.env\.NODE_ENV\b"
+    r"|\bimport\.meta\.vitest\b"
+    r"|\bimport\.meta\.env\.MODE\s*===?\s*['\"]test['\"]"
+)
+
+
+def _introduced_test_only_code(old_text: str, new_text: str) -> str | None:
+    """Identify new edits that make application code depend on a test environment."""
+    for label, pattern in (
+        ("a test-library import or require", _TEST_LIBRARY_IMPORT_RE),
+        ("a test global assignment", _TEST_GLOBAL_ASSIGNMENT_RE),
+        ("test-environment detection", _TEST_ENV_DETECTION_RE),
+    ):
+        if pattern.search(new_text) and not pattern.search(old_text):
+            return label
+    return None
 
 
 class ModelUnavailableError(RuntimeError):
@@ -92,7 +179,7 @@ class _EmptyCompletionError(RuntimeError):
 
 
 class _InvalidCompletionError(RuntimeError):
-    """The provider returned content that did not match the required JSON schema."""
+    """The provider returned content that failed schema or semantic validation."""
 
 
 def _is_transient_model_error(exc: Exception) -> bool:
@@ -200,33 +287,49 @@ def _create_completion(
 def _generate(client: OpenAI, config: AgentConfig, workspace: Path, spec: str,
               logger: EventLogger) -> int:
     paths = list_files(workspace, limit=1000)
-    sources = [p for p in paths if _application_file(p)][:12]
+    sources = select_generation_files(workspace, spec, max_files=12)
     if not sources:
         raise ValueError("No application source files found for generation")
     candidates = {p: str(redact(read_file(workspace, p), (config.api_key,))) for p in sources}
     existing = [p for p in paths if is_test_path(p)]
+    project = project_summary(workspace)
+
+    def parse_generation(completion: Any, content: str) -> GenerationResponse:
+        response = _parse_generation_response(completion, content)
+        inputs, outputs, _ = _usage_counts(completion)
+        if inputs + outputs > config.max_total_tokens:
+            raise _InvalidCompletionError(
+                f"Generation exceeded the token budget ({inputs + outputs} > {config.max_total_tokens})"
+            )
+        if not response.files:
+            raise _InvalidCompletionError(
+                "Model could not generate tests from the supplied specification"
+            )
+        files = [file.model_dump() for file in response.files]
+        # Do not allow credentials echoed by the model into files.
+        if config.api_key and any(config.api_key in file["content"] for file in files):
+            raise _InvalidCompletionError("Generated content contains a credential")
+        try:
+            validate_test_files(workspace, files)
+        except ValueError as exc:
+            raise _InvalidCompletionError(f"Generated tests were rejected: {exc}") from exc
+        return response
+
     response, completion, duration_ms, served_model = _create_completion(
         client,
         config,
         logger,
         stage="Generation",
-        parse=_parse_generation_response,
+        parse=parse_generation,
         messages=[{"role": "system", "content": GENERATION_PROMPT},
                   {"role": "user", "content": build_generation_prompt(
-                      str(redact(spec, (config.api_key,))), candidates, existing[:100])}],
+                      str(redact(spec, (config.api_key,))), candidates, existing[:100], project)}],
     )
     inputs, outputs, cached = _usage_counts(completion)
     logger.log("MODEL", f"Received generated tests from {served_model}", duration_ms=duration_ms,
                input_tokens=inputs, output_tokens=outputs, cached_tokens=cached)
-    if inputs + outputs > config.max_total_tokens:
-        raise ValueError("Generation exceeded the token budget")
-    if not response.files:
-        raise ValueError("Model could not generate tests from the supplied specification")
     logger.log("GENERATE", str(redact(response.analysis, (config.api_key,))))
     files = [file.model_dump() for file in response.files]
-    # Do not allow credentials echoed by the model into files.
-    if config.api_key and any(config.api_key in file["content"] for file in files):
-        raise ValueError("Generated content contains a credential")
     written = create_test_files(workspace, files)
     preview = "\n\n".join(
         f"--- /dev/null\n+++ b/{file['path']}\n"
@@ -343,7 +446,7 @@ def _validate_against_context(response: ModelResponse, candidates: dict[str, str
     if len(response.edits) > 20:
         raise ValueError("Model response contains too many edits")
     for edit in response.edits:
-        if not _application_file(edit.path):
+        if not is_application_source(edit.path):
             raise ValueError(f"Model proposed an edit outside application source: {edit.path}")
         source = candidates.get(edit.path)
         if source is None:
@@ -351,6 +454,11 @@ def _validate_against_context(response: ModelResponse, candidates: dict[str, str
         if not edit.old_text or source.count(edit.old_text) != 1:
             raise ValueError(
                 f"old_text for {edit.path} must be a non-empty unique substring of supplied content"
+            )
+        shim = _introduced_test_only_code(edit.old_text, edit.new_text)
+        if shim:
+            raise ValueError(
+                f"Edit for {edit.path} introduces {shim} into application source"
             )
 
 
@@ -373,15 +481,24 @@ def _request_edit(
     candidates: dict[str, str],
     logger: EventLogger,
     attempt: int,
+    project: dict[str, object] | None = None,
 ) -> tuple[ModelResponse, tuple[int, int, int], int, str]:
-    prompt = build_user_prompt(task_description, failure, candidates)
+    def parse_repair(completion: Any, content: str) -> ModelResponse:
+        response = _parse_model_response(completion, content)
+        try:
+            _validate_against_context(response, candidates)
+        except ValueError as exc:
+            raise _InvalidCompletionError(f"Repair edits were rejected: {exc}") from exc
+        return response
+
+    prompt = build_user_prompt(task_description, failure, candidates, project)
     parsed, completion, duration_ms, served_model = _create_completion(
         client,
         config,
         logger,
         stage="Repair",
         attempt=attempt,
-        parse=_parse_model_response,
+        parse=parse_repair,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
@@ -455,6 +572,149 @@ def run_agent(args: argparse.Namespace) -> int:
             logger.log("FAILED", "Could not write change report", error=str(exc))
 
 
+class _RepairTransaction:
+    """Remember original application files so failed repair attempts can be reverted."""
+
+    def __init__(self, workspace: Path, logger: EventLogger) -> None:
+        self.workspace = workspace
+        self.logger = logger
+        self.originals: dict[str, bytes] = {}
+        self.succeeded = False
+
+    def track(self, paths: list[str]) -> None:
+        for rel in paths:
+            if rel not in self.originals:
+                self.originals[rel] = (self.workspace / rel).read_bytes()
+
+    def commit(self) -> None:
+        self.succeeded = True
+
+    def rollback(self) -> None:
+        if self.succeeded or not self.originals:
+            return
+        try:
+            for rel, content in self.originals.items():
+                (self.workspace / rel).write_bytes(content)
+            self.logger.log(
+                "ROLLBACK",
+                "Reverted unvalidated application edits after failed run",
+                changed_files=sorted(self.originals),
+            )
+        except OSError as exc:
+            self.logger.log("FAILED", "Could not revert unvalidated application edits", error=str(exc))
+
+
+def _run_test_loop(
+    args: argparse.Namespace,
+    config: AgentConfig,
+    workspace: Path,
+    logger: EventLogger,
+    client: OpenAI,
+    command_env: dict[str, str],
+    task_description: str,
+    tokens_used: int,
+    repair: _RepairTransaction,
+) -> int:
+    last_failure = "Tests have not run."
+    for attempt in range(config.max_attempts + 1):
+        result = run_tests(workspace, config.command_timeout_seconds, env=command_env)
+        last_failure = _failure_text(result, (config.api_key,))
+        logger.log(
+            "TEST",
+            "Tests passed" if result["exit_code"] == 0 else "Tests failed",
+            attempt=attempt,
+            command=result["command"],
+            exit_code=result["exit_code"],
+            duration_ms=result["duration_ms"],
+            error=None if result["exit_code"] == 0 else last_failure[-4000:],
+        )
+        if result["exit_code"] == 0:
+            repair.commit()
+            logger.log("SUCCESS", "Task tests pass", attempt=attempt)
+            return 0
+        if args.generate_tests and not args.fix_generated:
+            logger.log("FAILED", "Generated or existing tests failed; review the trace and application behavior",
+                       attempt=attempt, error=last_failure[-4000:])
+            return 1
+        if attempt == config.max_attempts:
+            break
+
+        candidates = pick_relevant_files(workspace, last_failure, max_files=8, max_chars_each=8000)
+        candidates = {
+            path: str(redact(content, (config.api_key,)))
+            for path, content in candidates.items()
+        }
+        if not any(is_application_source(path) for path in candidates):
+            logger.log("FAILED", "No relevant application source files were available", attempt=attempt + 1)
+            return 1
+
+        try:
+            response, usage, model_duration, served_model = _request_edit(
+                client, config, task_description, last_failure, candidates,
+                logger=logger, attempt=attempt + 1, project=project_summary(workspace),
+            )
+            input_tokens, output_tokens, cached_tokens = usage
+            tokens_used += input_tokens + output_tokens
+            logger.log(
+                "MODEL",
+                f"Received model response from {served_model} "
+                f"({tokens_used}/{config.max_total_tokens} tokens used)",
+                attempt=attempt + 1,
+                duration_ms=model_duration,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
+            )
+            if tokens_used > config.max_total_tokens:
+                logger.log(
+                    "FAILED",
+                    "Total token budget was exceeded after the model response",
+                    attempt=attempt + 1,
+                    error=f"Used {tokens_used} tokens; cap is {config.max_total_tokens}.",
+                )
+                return 1
+            _validate_against_context(response, candidates)
+            logger.log("ANALYSIS", response.analysis, attempt=attempt + 1)
+            if not response.edits:
+                logger.log("FAILED", "Model found no safe edit", attempt=attempt + 1)
+                return 1
+
+            edit_dicts = [edit.model_dump() for edit in response.edits]
+            diff = _diff_preview(workspace, response.edits)
+            changed_paths = [edit.path for edit in response.edits]
+            logger.log(
+                "DIFF",
+                "Proposed diff (truncated to 12000 characters):\n" + diff,
+                attempt=attempt + 1,
+                changed_files=changed_paths,
+            )
+            repair.track(list(dict.fromkeys(changed_paths)))
+            written = apply_edits(workspace, edit_dicts)
+            logger.log(
+                "EDIT",
+                "Applied validated exact-text edits",
+                attempt=attempt + 1,
+                changed_files=written,
+            )
+        except Exception as exc:
+            if isinstance(exc, ModelUnavailableError):
+                message = "Model request failed for every configured model"
+            elif isinstance(exc, OpenAIError):
+                message = "Model request failed (check OPENAI_API_KEY, OPENAI_BASE_URL, and MODEL)"
+            else:
+                message = "Model response or edit could not be safely applied"
+            logger.log(
+                "FAILED",
+                message,
+                attempt=attempt + 1,
+                error=str(exc),
+            )
+            return 1
+
+    logger.log("FAILED", "Maximum repair attempts reached", error=last_failure[-4000:])
+    return 1
+
+
 def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Path,
                    logger: EventLogger) -> int:
     if args.bootstrap_tests:
@@ -513,103 +773,15 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
         except Exception as exc:
             logger.log("FAILED", "Test generation failed", error=str(exc))
             return 1
-    last_failure = "Tests have not run."
-
-    for attempt in range(config.max_attempts + 1):
-        result = run_tests(workspace, config.command_timeout_seconds, env=command_env)
-        last_failure = _failure_text(result, (config.api_key,))
-        logger.log(
-            "TEST",
-            "Tests passed" if result["exit_code"] == 0 else "Tests failed",
-            attempt=attempt,
-            command=result["command"],
-            exit_code=result["exit_code"],
-            duration_ms=result["duration_ms"],
-            error=None if result["exit_code"] == 0 else last_failure[-4000:],
+    repair = _RepairTransaction(workspace, logger)
+    try:
+        return _run_test_loop(
+            args, config, workspace, logger, client, command_env,
+            task_description, tokens_used, repair,
         )
-        if result["exit_code"] == 0:
-            logger.log("SUCCESS", "Task tests pass", attempt=attempt)
-            return 0
-        if args.generate_tests and not args.fix_generated:
-            logger.log("FAILED", "Generated or existing tests failed; review the trace and application behavior",
-                       attempt=attempt, error=last_failure[-4000:])
-            return 1
-        if attempt == config.max_attempts:
-            break
-
-        candidates = pick_relevant_files(workspace, last_failure, max_files=6, max_chars_each=8000)
-        candidates = {
-            path: str(redact(content, (config.api_key,)))
-            for path, content in candidates.items()
-        }
-        if not any(_application_file(path) for path in candidates):
-            logger.log("FAILED", "No relevant application source files were available", attempt=attempt + 1)
-            return 1
-
-        try:
-            response, usage, model_duration, served_model = _request_edit(
-                client, config, task_description, last_failure, candidates,
-                logger=logger, attempt=attempt + 1,
-            )
-            input_tokens, output_tokens, cached_tokens = usage
-            tokens_used += input_tokens + output_tokens
-            logger.log(
-                "MODEL",
-                f"Received model response from {served_model} "
-                f"({tokens_used}/{config.max_total_tokens} tokens used)",
-                attempt=attempt + 1,
-                duration_ms=model_duration,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cached_tokens=cached_tokens,
-            )
-            if tokens_used >= config.max_total_tokens:
-                logger.log(
-                    "FAILED",
-                    "Total token budget was exceeded after the model response",
-                    attempt=attempt + 1,
-                    error=f"Used {tokens_used} tokens; cap is {config.max_total_tokens}.",
-                )
-                return 1
-            _validate_against_context(response, candidates)
-            logger.log("ANALYSIS", response.analysis, attempt=attempt + 1)
-            if not response.edits:
-                logger.log("FAILED", "Model found no safe edit", attempt=attempt + 1)
-                return 1
-
-            edit_dicts = [edit.model_dump() for edit in response.edits]
-            diff = _diff_preview(workspace, response.edits)
-            changed_paths = [edit.path for edit in response.edits]
-            logger.log(
-                "DIFF",
-                "Proposed diff (truncated to 12000 characters):\n" + diff,
-                attempt=attempt + 1,
-                changed_files=changed_paths,
-            )
-            written = apply_edits(workspace, edit_dicts)
-            logger.log(
-                "EDIT",
-                "Applied validated exact-text edits",
-                attempt=attempt + 1,
-                changed_files=written,
-            )
-        except Exception as exc:
-            if isinstance(exc, ModelUnavailableError):
-                message = "Model request failed for every configured model"
-            elif isinstance(exc, OpenAIError):
-                message = "Model request failed (check OPENAI_API_KEY, OPENAI_BASE_URL, and MODEL)"
-            else:
-                message = "Model response or edit could not be safely applied"
-            logger.log(
-                "FAILED",
-                message,
-                attempt=attempt + 1,
-                error=str(exc),
-            )
-            return 1
-
-    logger.log("FAILED", "Maximum repair attempts reached", error=last_failure[-4000:])
-    return 1
+    finally:
+        if not repair.succeeded:
+            repair.rollback()
 
 
 def parse_args() -> argparse.Namespace:

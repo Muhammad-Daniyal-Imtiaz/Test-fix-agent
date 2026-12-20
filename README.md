@@ -57,10 +57,19 @@ Use a specification for one observable behavior.
 
 Bootstrap adds pinned Vitest and React Testing Library dependencies, a Vitest
 configuration and a setup file when no Jest or Vitest runner is detected. It
-installs with `npm install --ignore-scripts` when the manifest changes, allowing
-up to 10 minutes for installation. Existing
-runner configuration is preserved. Some applications need additional mocks for
-Next.js, WebGL or external services. Those mocks require project-specific review.
+also completes a partial Vitest project (for example, `vitest` installed but no
+config, setup or test script) and adds only a missing test script for an
+existing Jest project. Existing runner configuration and existing test scripts
+are preserved. Vitest aliases come from `jsconfig.json`/`tsconfig.json` path
+mappings, and `test/setup.js` supplies common jsdom polyfills (`matchMedia`,
+`scrollTo`, `scrollBy`, `scrollIntoView`, `requestAnimationFrame`,
+`ResizeObserver`, `IntersectionObserver`). Every requested change is validated
+before writing; a conflicting setup file aborts without leaving partial files.
+Bootstrap installs with `npm install --ignore-scripts` when the manifest
+changes, allowing up to 10 minutes for installation. Some applications still
+need additional mocks for Next.js, WebGL or external services. Those mocks are
+best placed in the generated test with `vi.mock` or `jest.mock` after
+project-specific review.
 
 The original task stays unchanged. Each run saves its copied application under
 `runs/<task_id>/workspace` and writes `runs/<task_id>/changes/summary.json` and
@@ -75,7 +84,13 @@ You can request explicit dependency changes in the copy using repeated
 require an exact version. Review the change report before applying any changes
 to the original project.
 
-Supply a specification describing what users should observe. The agent creates up to three new test files in the copied workspace and runs the suite.
+Supply a specification describing what users should observe. The agent ranks
+application source files by relevance to the specification (up to 12), includes
+project metadata such as the detected runner, test command and path aliases,
+and creates up to three new test files in the copied workspace. Generated test
+files must use a discoverable `.test.js`, `.test.jsx`, `.test.ts`, `.test.tsx`
+or `.spec.*` name and must import and use an existing application source file.
+The agent then runs the suite.
 
 ```powershell
 python agent.py --task tasks/task_001 --generate-tests --spec "Clicking Increment increases the count by one."
@@ -89,7 +104,7 @@ python agent.py --task tasks/task_001 --generate-tests --spec "Clicking Incremen
 
 Each run needs a fresh `runs/<task_id>/workspace`. Preserve or move the previous run before rerunning the same task. Install the task dependencies beforehand or explicitly pass `--allow-install`.
 
-The repair mode only permits edits to selected application files. Existing and generated tests remain fixed, including their assertions. Generation can reject skipped, focused, and obvious unconditional tests. Review generated tests against the specification before relying on them. Static checks cannot guarantee that every assertion captures the intended behavior or that a source change is correct.
+The repair mode only permits edits to selected application files. Existing and generated tests remain fixed, including their assertions. Repair ranks files from error-referenced paths and the import graph of failing tests, and keeps the end of the failure output where stack traces usually appear. If a repair run still fails after edits were applied, those application edits are rolled back so unvalidated changes are not left in the workspace. Repairs that add test-library imports, test globals, or test-environment checks to application code are rejected. Generation rejects skipped or focused tests, obvious unconditional assertions, Testing Library helpers used without an import, `toHaveAttribute` assertions on React event handlers, credentials, paths outside the workspace, undiscoverable test names, and test files that do not import or use an application-source binding. Review generated tests against the specification before relying on them. Static checks cannot guarantee that every assertion captures the intended behavior or that a source change is correct.
 
 The optional `--allow-install` flag permits `npm install` in the copied workspace when it has no `node_modules` directory. It is off by default. The agent does not install packages in the original task directory.
 
@@ -104,7 +119,7 @@ MODEL=z-ai/glm-5.3:free
 MODEL_FALLBACKS=google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,recursive/flint-v1.1:free,liquid/lfm-3-1.7b:free
 ```
 
-Transient model failures (connection errors, timeouts, 429, and 5xx responses) are retried by trying every configured model in order, waiting 5 seconds and then 15 seconds between full passes (honoring `Retry-After`, capped at 30 seconds per wait and 60 seconds of total retry wait). A model that returns empty content or JSON that fails schema validation is skipped on later passes. Authentication, bad-request, and model-not-found errors are not retried or switched. When every model fails, the run stops with a clear error and a trace.
+Transient model failures (connection errors, timeouts, 429, and 5xx responses) are retried by trying every configured model in order, waiting 5 seconds and then 15 seconds between full passes (honoring `Retry-After`, capped at 30 seconds per wait and 60 seconds of total retry wait). A model that returns empty content, invalid JSON, an invalid edit, or a generated test that fails validation is skipped on later passes and the next fallback model is tried. JSON wrapped in a Markdown fence or short prose is accepted, and paths use normalized forward slashes. Authentication, bad-request, and model-not-found errors are not retried or switched. When every model fails, the run stops with a clear error and a trace.
 
 Use the exact model slug from <https://openrouter.ai/models>. The model must advertise `response_format` support (JSON-object output), since the agent requests strict JSON. Verified free options with JSON mode: `z-ai/glm-5.3:free` (primary), `google/gemma-4-31b-it:free`, `google/gemma-4-26b-a4b-it:free`, and two smaller last-resort fallbacks, `recursive/flint-v1.1:free` and `liquid/lfm-3-1.7b:free` (verified live end-to-end, but slower). Free endpoints can also return transient `429` provider errors from overloaded shared pools; when every model fails, the run stops with a clear error and a trace. Free variants are limited to about 20 requests/minute and 50 requests/day (1000/day after buying at least $10 in credits); the agent uses at most 4 successful model responses per run (1 generation + up to 3 repairs). Get a key at <https://openrouter.ai/keys>. Only the values in `.env` need to change; `ARC_OPENAI_API_MODE=chat_completions` stays the same.
 
@@ -117,6 +132,7 @@ Create a new directory under `tasks/` containing a `package.json` and your React
 - At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout and a 300-second model timeout. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per request.
 - In repair mode, test files are supplied as read-only context; the model may edit only application source files, so test assertions and configuration remain unchanged.
 - A 120,000-token combined input and output budget; the run stops if observed usage exceeds it.
-- Model edits must target supplied files and replace an exact, unique text segment. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it.
+- Model edits must target supplied files and replace an exact, unique text segment. Before accepting a repair, the agent rejects edits that try to satisfy tests by importing test libraries, assigning Testing Library helpers onto globals, or detecting Vitest/Jest environments in application code. Applied edits are rolled back if the run ultimately fails, and file line endings are preserved. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it. Up to 8 context files are sent for repair.
+- Test commands are forced out of Vitest/Jest watch mode. Commands run without a shell, and a timed-out command has its entire child-process tree terminated. Console output replaces characters unsupported by the terminal encoding while the JSONL trace stays UTF-8.
 - `.env` files, lockfiles, `node_modules`, `.git`, and `.next` are excluded or protected. API keys are never included in prompts and are redacted from trace and console output.
 - No automatic commit or push. The JSONL trace is written to `runs/<task_id>/trace.jsonl`.

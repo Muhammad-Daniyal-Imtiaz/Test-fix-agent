@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,17 @@ def redact(value: Any, secrets: tuple[str, ...] = ()) -> Any:
     if isinstance(value, dict):
         return {key: redact(item, secrets) for key, item in value.items()}
     return value
+
+
+def _safe_console(text: str) -> str:
+    """Keep console printing from crashing on Unicode-unsafe terminals."""
+    encoding = getattr(sys.stdout, "encoding", None)
+    if not encoding:
+        return text
+    try:
+        return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+    except (LookupError, ValueError):
+        return text
 
 
 class EventLogger:
@@ -96,8 +108,8 @@ class EventLogger:
             trace.write(json.dumps(safe_event, ensure_ascii=False) + "\n")
 
         color = Fore.GREEN if stage == "SUCCESS" else Fore.RED if stage == "FAILED" else Fore.CYAN
-        print(f"{color}[{stage}]{Style.RESET_ALL} {safe_event['message']}")
+        print(_safe_console(f"{color}[{stage}]{Style.RESET_ALL} {safe_event['message']}"))
         if stage == "FAILED" and safe_event.get("error"):
             detail = " ".join(_ANSI_ESCAPE.sub("", str(safe_event["error"])).split())
             if detail:
-                print(f"  {detail[:400]}")
+                print(_safe_console(f"  {detail[:400]}"))

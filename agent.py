@@ -9,7 +9,9 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -142,6 +144,10 @@ _MODEL_RETRY_DELAYS = (5.0, 15.0)
 _MIN_INSTALL_TIMEOUT_SECONDS = 600
 _MAX_RETRY_AFTER_SECONDS = 30.0
 _MAX_TOTAL_RETRY_SECONDS = 60.0
+_HEARTBEAT_SECONDS = 30.0
+_MODEL_COOLDOWN_SECONDS = 300.0
+_MODEL_FAILURE_THRESHOLD = 2
+_DEADLINE_COOLDOWN_SECONDS = 1800.0
 
 _TEST_LIBRARY_IMPORT_RE = re.compile(
     r"""(?:from\s+|require\s*\(\s*|import\s*)['"](?:@testing-library(?:/[^'"]*)?|vitest(?:/[^'"]*)?|@vitest/[^'"]*|jest(?:/[^'"]*)?|@jest/[^'"]*|jsdom(?:/[^'"]*)?)['"]"""
@@ -182,6 +188,153 @@ class _InvalidCompletionError(RuntimeError):
     """The provider returned content that failed schema or semantic validation."""
 
 
+class _ModelDeadlineError(RuntimeError):
+    """A model request exceeded its hard wall-clock deadline."""
+
+
+class _ModelHealth:
+    """Remember failing or hanging models across stages and recent runs."""
+
+    def __init__(
+        self,
+        threshold: int = _MODEL_FAILURE_THRESHOLD,
+        cooldown_seconds: float = _MODEL_COOLDOWN_SECONDS,
+        deadline_cooldown_seconds: float = _DEADLINE_COOLDOWN_SECONDS,
+        store: Path | None = None,
+    ) -> None:
+        self.threshold = threshold
+        self.cooldown_seconds = cooldown_seconds
+        self.deadline_cooldown_seconds = deadline_cooldown_seconds
+        self.store = store
+        self._failures: dict[str, int] = {}
+        self._cooling_until: dict[str, float] = {}
+        self._load_persisted()
+
+    def _read_store(self) -> dict[str, float]:
+        if self.store is None:
+            return {}
+        try:
+            data = json.loads(self.store.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        now = time.time()
+        return {
+            str(model): float(expires)
+            for model, expires in data.items()
+            if isinstance(expires, (int, float)) and float(expires) > now
+        }
+
+    def _write_store(self, data: dict[str, float]) -> None:
+        if self.store is None:
+            return
+        try:
+            self.store.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.store.with_suffix(".tmp")
+            temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            temporary.replace(self.store)
+        except OSError:
+            pass
+
+    def _load_persisted(self) -> None:
+        data = self._read_store()
+        now_wall = time.time()
+        now_monotonic = time.monotonic()
+        for model, expires in data.items():
+            remaining = expires - now_wall
+            if remaining > 0:
+                self._cooling_until[model] = now_monotonic + remaining
+
+    def record_failure(self, model: str, *, deadline: bool = False) -> None:
+        count = self._failures.get(model, 0) + 1
+        self._failures[model] = count
+        if deadline:
+            # A model that hangs once is likely to hang again soon; remember it
+            # across runs so the next run tries healthier models first.
+            self._cooling_until[model] = time.monotonic() + self.deadline_cooldown_seconds
+            data = self._read_store()
+            data[model] = time.time() + self.deadline_cooldown_seconds
+            self._write_store(data)
+        elif count >= self.threshold:
+            self._cooling_until[model] = time.monotonic() + self.cooldown_seconds
+
+    def record_success(self, model: str) -> None:
+        self._failures.pop(model, None)
+        self._cooling_until.pop(model, None)
+        if self.store is not None:
+            data = self._read_store()
+            if data.pop(model, None) is not None:
+                self._write_store(data)
+
+    def cooling(self, models: tuple[str, ...]) -> tuple[str, ...]:
+        now = time.monotonic()
+        return tuple(m for m in models if self._cooling_until.get(m, 0.0) > now)
+
+    def order(self, models: tuple[str, ...]) -> tuple[str, ...]:
+        """Keep healthy models first while still allowing cooled models to recover."""
+        now = time.monotonic()
+        healthy = [m for m in models if self._cooling_until.get(m, 0.0) <= now]
+        cooling = [m for m in models if self._cooling_until.get(m, 0.0) > now]
+        return tuple(healthy + cooling)
+
+
+def _stage_deadline(config: AgentConfig, stage: str) -> float:
+    """Generation may legitimately be slow; repair responses should be quick."""
+    deadline = float(config.model_deadline_seconds)
+    if stage != "Generation":
+        deadline = min(deadline, float(config.repair_deadline_seconds))
+    return max(deadline, 1.0)
+
+
+def _call_with_deadline(
+    call: Callable[[], Any],
+    deadline_seconds: float,
+    label: str,
+    logger: EventLogger,
+    attempt: int | None = None,
+) -> Any:
+    """Run a blocking provider call with a hard wall-clock cap.
+
+    The OpenAI SDK's timeout is a per-read timeout, so a slow trickle of tokens
+    can outlive it. A daemon worker thread plus a hard deadline guarantees the
+    caller is never blocked past ``deadline_seconds``.
+    """
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, name="model-request", daemon=True)
+    started = time.monotonic()
+    worker.start()
+    next_heartbeat = _HEARTBEAT_SECONDS
+    while worker.is_alive():
+        elapsed = time.monotonic() - started
+        remaining = deadline_seconds - elapsed
+        if remaining <= 0:
+            raise _ModelDeadlineError(
+                f"{label} exceeded the {deadline_seconds:.0f}s hard deadline"
+            )
+        step = max(min(remaining, next_heartbeat - elapsed), 0.05)
+        worker.join(step)
+        elapsed = time.monotonic() - started
+        if worker.is_alive() and elapsed >= next_heartbeat:
+            logger.log(
+                "MODEL",
+                f"Still waiting for {label} after {elapsed:.0f}s "
+                f"(hard deadline {deadline_seconds:.0f}s)",
+                attempt=attempt,
+            )
+            next_heartbeat += _HEARTBEAT_SECONDS
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
 def _is_transient_model_error(exc: Exception) -> bool:
     if isinstance(exc, (APIConnectionError, APITimeoutError)):
         return True
@@ -210,10 +363,14 @@ def _create_completion(
     stage: str,
     parse: Callable[[Any, str], Any],
     attempt: int | None = None,
+    health: _ModelHealth | None = None,
 ) -> tuple[Any, Any, int, str]:
     """Call the model, retrying transient failures and switching to fallback models."""
     started = time.monotonic()
     models = (config.model, *config.model_fallbacks)
+    if health is not None:
+        models = health.order(models)
+    deadline = _stage_deadline(config, stage)
     slept = 0.0
     unusable: set[str] = set()
     last_error: Exception | None = None
@@ -223,13 +380,24 @@ def _create_completion(
             if model in unusable:
                 continue
             tried = True
+            logger.log(
+                "MODEL",
+                f"Requesting {stage.lower()} from {model} (hard deadline {deadline:.0f}s)",
+                attempt=attempt,
+            )
             try:
-                completion = client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    response_format={"type": "json_object"},
-                    temperature=0,
-                    timeout=config.model_timeout_seconds,
+                completion = _call_with_deadline(
+                    lambda chosen=model: client.chat.completions.create(
+                        model=chosen,
+                        messages=messages,
+                        response_format={"type": "json_object"},
+                        temperature=0,
+                        timeout=config.model_timeout_seconds,
+                    ),
+                    deadline_seconds=deadline,
+                    label=f"{stage.lower()} request to {model}",
+                    logger=logger,
+                    attempt=attempt,
                 )
                 choices = getattr(completion, "choices", None)
                 content = getattr(getattr(choices[0], "message", None), "content", None) if choices else None
@@ -238,20 +406,31 @@ def _create_completion(
                 parsed = parse(completion, content)
                 duration_ms = int((time.monotonic() - started) * 1000)
                 served_model = str(getattr(completion, "model", None) or model)
+                if health is not None:
+                    health.record_success(model)
                 return parsed, completion, duration_ms, served_model
-            except (OpenAIError, _EmptyCompletionError, _InvalidCompletionError) as exc:
+            except (OpenAIError, _EmptyCompletionError, _InvalidCompletionError,
+                    _ModelDeadlineError) as exc:
                 if isinstance(exc, OpenAIError) and not _is_transient_model_error(exc):
                     raise
                 last_error = exc
-                transient = _is_transient_model_error(exc)
+                deadline_hit = isinstance(exc, _ModelDeadlineError)
+                transient = isinstance(exc, OpenAIError) and _is_transient_model_error(exc)
                 if not transient:
                     # A temperature-0 model that returned invalid JSON/empty content
                     # would likely repeat it on another round; skip it next time.
                     unusable.add(model)
+                if health is not None and (transient or deadline_hit):
+                    health.record_failure(model, deadline=deadline_hit)
+                if deadline_hit:
+                    outcome = "exceeded its hard deadline"
+                elif transient:
+                    outcome = "failed transiently"
+                else:
+                    outcome = "returned unusable output"
                 logger.log(
                     "RETRY",
-                    f"{stage} request to {model} "
-                    f"{'failed transiently' if transient else 'returned unusable output'}",
+                    f"{stage} request to {model} {outcome}",
                     attempt=attempt,
                     error=str(exc),
                 )
@@ -278,14 +457,19 @@ def _create_completion(
             error=str(last_error),
         )
         time.sleep(delay)
+    hint = (
+        f" Each request is capped at {deadline:.0f}s (MODEL_DEADLINE_SECONDS)."
+        if isinstance(last_error, _ModelDeadlineError)
+        else ""
+    )
     raise ModelUnavailableError(
         f"All configured models failed for {stage.lower()} ({', '.join(models)}). "
-        f"Last error: {last_error}"
+        f"Last error: {last_error}{hint}"
     ) from last_error
 
 
 def _generate(client: OpenAI, config: AgentConfig, workspace: Path, spec: str,
-              logger: EventLogger) -> int:
+              logger: EventLogger, health: _ModelHealth | None = None) -> int:
     paths = list_files(workspace, limit=1000)
     sources = select_generation_files(workspace, spec, max_files=12)
     if not sources:
@@ -324,6 +508,7 @@ def _generate(client: OpenAI, config: AgentConfig, workspace: Path, spec: str,
         messages=[{"role": "system", "content": GENERATION_PROMPT},
                   {"role": "user", "content": build_generation_prompt(
                       str(redact(spec, (config.api_key,))), candidates, existing[:100], project)}],
+        health=health,
     )
     inputs, outputs, cached = _usage_counts(completion)
     logger.log("MODEL", f"Received generated tests from {served_model}", duration_ms=duration_ms,
@@ -482,6 +667,7 @@ def _request_edit(
     logger: EventLogger,
     attempt: int,
     project: dict[str, object] | None = None,
+    health: _ModelHealth | None = None,
 ) -> tuple[ModelResponse, tuple[int, int, int], int, str]:
     def parse_repair(completion: Any, content: str) -> ModelResponse:
         response = _parse_model_response(completion, content)
@@ -503,6 +689,7 @@ def _request_edit(
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
+        health=health,
     )
     return parsed, _usage_counts(completion), duration_ms, served_model
 
@@ -533,6 +720,33 @@ def _maybe_install(
     return result["exit_code"] == 0
 
 
+def _apply_overrides(config: AgentConfig, args: argparse.Namespace) -> AgentConfig:
+    """Apply per-run model overrides without editing .env."""
+    model = (getattr(args, "model", None) or "").strip() or config.model
+    supplied_fallbacks = getattr(args, "fallback", None)
+    if supplied_fallbacks:
+        cleaned = tuple(
+            name.strip() for name in supplied_fallbacks if name and name.strip()
+        )
+        fallbacks = cleaned
+    else:
+        fallbacks = config.model_fallbacks
+    # Never repeat the primary model in the fallback chain.
+    fallbacks = tuple(dict.fromkeys(name for name in fallbacks if name != model))
+    deadline = config.model_deadline_seconds
+    override_deadline = getattr(args, "model_deadline_seconds", None)
+    if override_deadline is not None:
+        if override_deadline < 1:
+            raise ValueError("--model-deadline-seconds must be at least 1")
+        deadline = override_deadline
+    return replace(
+        config,
+        model=model,
+        model_fallbacks=fallbacks,
+        model_deadline_seconds=deadline,
+    )
+
+
 def run_agent(args: argparse.Namespace) -> int:
     if (args.add_dependency or args.remove_dependency) and not args.bootstrap_tests:
         print("Dependency changes require --bootstrap-tests.", file=sys.stderr)
@@ -544,7 +758,7 @@ def run_agent(args: argparse.Namespace) -> int:
         print("--fix-generated requires --generate-tests.", file=sys.stderr)
         return 2
     try:
-        config = load_config()
+        config = _apply_overrides(load_config(), args)
         source, task_id = _task_source(config.workspace_root, args.task)
     except (ValueError, OSError) as exc:
         print(f"Configuration error: {redact(str(exc))}", file=sys.stderr)
@@ -562,14 +776,24 @@ def run_agent(args: argparse.Namespace) -> int:
 
     logger = EventLogger(trace_path, secrets=(config.api_key,))
     before = snapshot(workspace)
+    started = time.monotonic()
+    exit_code = 1
     try:
-        return _run_workspace(args, config, workspace, logger)
+        exit_code = _run_workspace(args, config, workspace, logger)
+        return exit_code
     finally:
         try:
             write_changes(workspace, run_dir / "changes", before, (config.api_key,))
             logger.log("CHANGES", "Change report saved alongside the workspace")
         except OSError as exc:
             logger.log("FAILED", "Could not write change report", error=str(exc))
+        elapsed = time.monotonic() - started
+        logger.log(
+            "SUMMARY",
+            f"Run finished with exit code {exit_code} after {elapsed:.1f}s",
+            exit_code=exit_code,
+            duration_ms=int(elapsed * 1000),
+        )
 
 
 class _RepairTransaction:
@@ -614,6 +838,7 @@ def _run_test_loop(
     task_description: str,
     tokens_used: int,
     repair: _RepairTransaction,
+    health: _ModelHealth | None = None,
 ) -> int:
     last_failure = "Tests have not run."
     for attempt in range(config.max_attempts + 1):
@@ -652,6 +877,7 @@ def _run_test_loop(
             response, usage, model_duration, served_model = _request_edit(
                 client, config, task_description, last_failure, candidates,
                 logger=logger, attempt=attempt + 1, project=project_summary(workspace),
+                health=health,
             )
             input_tokens, output_tokens, cached_tokens = usage
             tokens_used += input_tokens + output_tokens
@@ -698,7 +924,17 @@ def _run_test_loop(
             )
         except Exception as exc:
             if isinstance(exc, ModelUnavailableError):
-                message = "Model request failed for every configured model"
+                detail = str(exc)
+                if "hard deadline" in detail:
+                    message = (
+                        "Model request hit the hard deadline for every configured model; "
+                        "increase MODEL_DEADLINE_SECONDS or pin a working model with --model"
+                    )
+                else:
+                    message = (
+                        "Model request failed for every configured model; "
+                        "pin a working model with --model if free endpoints keep failing"
+                    )
             elif isinstance(exc, OpenAIError):
                 message = "Model request failed (check OPENAI_API_KEY, OPENAI_BASE_URL, and MODEL)"
             else:
@@ -764,11 +1000,26 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
 
     task_description = args.description or "Fix the failing frontend unit or component test."
     tokens_used = 0
+    health = _ModelHealth(store=config.workspace_root / "runs" / ".model-health.json")
+    chain = (config.model, *config.model_fallbacks)
+    logger.log(
+        "MODEL",
+        "Model chain: "
+        + ", ".join(chain)
+        + f" (hard deadline {config.model_deadline_seconds}s generation, "
+        + f"{min(config.model_deadline_seconds, config.repair_deadline_seconds)}s repair)",
+    )
+    cooling = health.cooling(chain)
+    if cooling:
+        logger.log(
+            "MODEL",
+            "Recently unresponsive models will be tried last: " + ", ".join(cooling),
+        )
     if args.generate_tests:
         try:
             if not (workspace / "node_modules").is_dir():
                 raise ValueError("Install the task's test dependencies first or explicitly use --allow-install")
-            tokens_used = _generate(client, config, workspace, args.spec, logger)
+            tokens_used = _generate(client, config, workspace, args.spec, logger, health=health)
             task_description = "Fix application code to satisfy the specified behavior: " + str(redact(args.spec, (config.api_key,)))
         except Exception as exc:
             logger.log("FAILED", "Test generation failed", error=str(exc))
@@ -777,7 +1028,7 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
     try:
         return _run_test_loop(
             args, config, workspace, logger, client, command_env,
-            task_description, tokens_used, repair,
+            task_description, tokens_used, repair, health=health,
         )
     finally:
         if not repair.succeeded:
@@ -800,6 +1051,20 @@ def parse_args() -> argparse.Namespace:
         "--allow-install",
         action="store_true",
         help="Allow npm install in the copied workspace when node_modules is absent",
+    )
+    parser.add_argument("--model", metavar="MODEL", help="Override MODEL for this run only")
+    parser.add_argument(
+        "--fallback",
+        action="append",
+        default=[],
+        metavar="MODEL",
+        help="Replace MODEL_FALLBACKS for this run (repeatable)",
+    )
+    parser.add_argument(
+        "--model-deadline-seconds",
+        type=int,
+        metavar="SECONDS",
+        help="Hard wall-clock cap for each model request (default: MODEL_DEADLINE_SECONDS or 900)",
     )
     return parser.parse_args()
 

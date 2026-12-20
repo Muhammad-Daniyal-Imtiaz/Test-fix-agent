@@ -121,6 +121,25 @@ MODEL_FALLBACKS=google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,recurs
 
 Transient model failures (connection errors, timeouts, 429, and 5xx responses) are retried by trying every configured model in order, waiting 5 seconds and then 15 seconds between full passes (honoring `Retry-After`, capped at 30 seconds per wait and 60 seconds of total retry wait). A model that returns empty content, invalid JSON, an invalid edit, or a generated test that fails validation is skipped on later passes and the next fallback model is tried. JSON wrapped in a Markdown fence or short prose is accepted, and paths use normalized forward slashes. Authentication, bad-request, and model-not-found errors are not retried or switched. When every model fails, the run stops with a clear error and a trace.
 
+Each model request has a **hard wall-clock deadline** enforced with a watchdog worker, separate from the 300-second SDK read timeout. Generation uses `MODEL_DEADLINE_SECONDS` (default 900); repair uses `REPAIR_DEADLINE_SECONDS` (default 300, capped by the generation value). A slow model cannot stall the run past those caps: when a deadline is hit, the agent logs it and moves to the next model. While a request is still running, a `MODEL Still waiting for ...` heartbeat is logged every 30 seconds so long free-tier waits are visible. Models that fail transiently twice within a run are deprioritized for five minutes; a model that hits a hard deadline is remembered in `runs/.model-health.json` and tried last for the next 30 minutes, so repeated runs do not keep paying for a hung endpoint. A later success clears that record.
+
+Optional per-run overrides (no `.env` edit needed):
+
+```powershell
+# Pin a working model and skip dead free endpoints for this run
+python agent.py --task tasks/task_001 --model recursive/flint-v1.1:free
+
+# Give generation a longer hard cap (for example 20 minutes)
+python agent.py --task tasks/Developer-Portfolio --model-deadline-seconds 1200
+
+# Replace the fallback list for this run
+python agent.py --task tasks/task_001 --fallback recursive/flint-v1.1:free --fallback liquid/lfm-3-1.7b:free
+```
+
+Integer settings in `.env` are also validated with clear errors: `MODEL_DEADLINE_SECONDS`, `REPAIR_DEADLINE_SECONDS`, `MODEL_TIMEOUT_SECONDS`, `MAX_ATTEMPTS`, `COMMAND_TIMEOUT_SECONDS`, and `MAX_TOTAL_TOKENS`.
+
+On the free tier a single hung primary can consume its whole generation deadline before a fallback answers. For a fresh bootstrap + generation run, allow an outer shell timeout of at least 45 minutes, or pin the model that is currently answering with `--model`.
+
 Use the exact model slug from <https://openrouter.ai/models>. The model must advertise `response_format` support (JSON-object output), since the agent requests strict JSON. Verified free options with JSON mode: `z-ai/glm-5.3:free` (primary), `google/gemma-4-31b-it:free`, `google/gemma-4-26b-a4b-it:free`, and two smaller last-resort fallbacks, `recursive/flint-v1.1:free` and `liquid/lfm-3-1.7b:free` (verified live end-to-end, but slower). Free endpoints can also return transient `429` provider errors from overloaded shared pools; when every model fails, the run stops with a clear error and a trace. Free variants are limited to about 20 requests/minute and 50 requests/day (1000/day after buying at least $10 in credits); the agent uses at most 4 successful model responses per run (1 generation + up to 3 repairs). Get a key at <https://openrouter.ai/keys>. Only the values in `.env` need to change; `ARC_OPENAI_API_MODE=chat_completions` stays the same.
 
 ## Add a task
@@ -129,7 +148,7 @@ Create a new directory under `tasks/` containing a `package.json` and your React
 
 ## Safety limits
 
-- At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout and a 300-second model timeout. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per request.
+- At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout, a 300-second model read timeout, a 900-second hard generation deadline and a 300-second hard repair deadline per model request. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per request. The trace ends with a `SUMMARY` event giving the exit code and total elapsed time.
 - In repair mode, test files are supplied as read-only context; the model may edit only application source files, so test assertions and configuration remain unchanged.
 - A 120,000-token combined input and output budget; the run stops if observed usage exceeds it.
 - Model edits must target supplied files and replace an exact, unique text segment. Before accepting a repair, the agent rejects edits that try to satisfy tests by importing test libraries, assigning Testing Library helpers onto globals, or detecting Vitest/Jest environments in application code. Applied edits are rolled back if the run ultimately fails, and file line endings are preserved. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it. Up to 8 context files are sent for repair.

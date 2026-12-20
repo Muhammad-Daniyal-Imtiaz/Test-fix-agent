@@ -26,6 +26,22 @@ class AgentConfig:
     debug: bool
     dotenv_keys: tuple[str, ...]
     model_fallbacks: tuple[str, ...] = ()
+    model_deadline_seconds: int = 900
+    repair_deadline_seconds: int = 300
+
+
+def _int_setting(name: str, default: int, minimum: int = 1) -> int:
+    """Read an integer override from the environment with a clear error."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer number of seconds, got {raw!r}") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}, got {value}")
+    return value
 
 
 def load_config() -> AgentConfig:
@@ -56,10 +72,12 @@ def load_config() -> AgentConfig:
     )
 
     return AgentConfig(
-        max_attempts=3,
-        command_timeout_seconds=180,
-        model_timeout_seconds=300,
-        max_total_tokens=120_000,
+        max_attempts=_int_setting("MAX_ATTEMPTS", 3, minimum=0),
+        command_timeout_seconds=_int_setting("COMMAND_TIMEOUT_SECONDS", 180),
+        model_timeout_seconds=_int_setting("MODEL_TIMEOUT_SECONDS", 300),
+        model_deadline_seconds=_int_setting("MODEL_DEADLINE_SECONDS", 900),
+        repair_deadline_seconds=_int_setting("REPAIR_DEADLINE_SECONDS", 300),
+        max_total_tokens=_int_setting("MAX_TOTAL_TOKENS", 120_000),
         workspace_root=PROJECT_ROOT,
         model=primary_model,
         base_url=os.environ["OPENAI_BASE_URL"].strip(),

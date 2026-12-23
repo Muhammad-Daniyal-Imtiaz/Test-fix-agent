@@ -1,0 +1,11 @@
+--- a/src/App.jsx
++++ b/src/App.jsx
+@@ -6,7 +6,7 @@
+   return (
+     <main>
+       <p>Count: {count}</p>
+-      <button onClick={() => setCount(count)} type="button">
++      <button onClick={() => setCount(count + 1)} type="button">
+         Increment
+       </button>
+     </main>

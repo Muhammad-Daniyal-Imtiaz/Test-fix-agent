@@ -1,0 +1,59 @@
+[
+  {
+    "path": "package-lock.json",
+    "change": "modified"
+  },
+  {
+    "path": "package.json",
+    "change": "modified",
+    "fields": [
+      {
+        "field": "devDependencies.@testing-library/dom",
+        "before": null,
+        "after": "10.4.2"
+      },
+      {
+        "field": "devDependencies.@testing-library/jest-dom",
+        "before": null,
+        "after": "6.9.1"
+      },
+      {
+        "field": "devDependencies.@testing-library/react",
+        "before": null,
+        "after": "16.3.0"
+      },
+      {
+        "field": "devDependencies.@testing-library/user-event",
+        "before": null,
+        "after": "14.6.1"
+      },
+      {
+        "field": "devDependencies.jsdom",
+        "before": null,
+        "after": "26.1.0"
+      },
+      {
+        "field": "devDependencies.vitest",
+        "before": null,
+        "after": "3.2.4"
+      },
+      {
+        "field": "scripts.test",
+        "before": null,
+        "after": "vitest run"
+      }
+    ]
+  },
+  {
+    "path": "src/app/comp/Header/page.test.jsx",
+    "change": "added"
+  },
+  {
+    "path": "test/setup.js",
+    "change": "added"
+  },
+  {
+    "path": "vitest.config.mjs",
+    "change": "added"
+  }
+]

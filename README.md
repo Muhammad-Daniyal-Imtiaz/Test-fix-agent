@@ -76,7 +76,33 @@ The original task stays unchanged. Each run saves its copied application under
 `changes.patch`. The summary lists added, removed and modified files and the
 changed fields in package manifests. The patch contains text diffs where
 available. Installed packages, environment files and databases are excluded.
-Move an existing run before starting another run for the same task.
+Use `--resume` to continue the saved workspace. Use `--reset-run` to discard the
+saved workspace and start over for that task. Resume checks that the source task
+has not changed. Completed bootstrap and test generation phases are remembered,
+model token usage and repair attempts are checkpointed, and a repair response
+received before a stop can be applied without another model request.
+
+For example, resume an interrupted generated test run with the same behavior
+specification:
+
+```powershell
+.\.venv\Scripts\python.exe agent.py --task tasks/Developer-Portfolio `
+  --resume --bootstrap-tests --allow-install --generate-tests `
+  --spec "The navigation displays links to the portfolio sections." --fix-generated
+```
+
+When more than eight unit test files are present, the runner uses test file
+slices (eight files by default), verifies one slice at a time and stores the
+current slice index. Use `--slice-size` to choose a different group size. A
+timed-out slice is recorded as blocked and reruns on resume after you adjust
+the command timeout or resolve the setup issue.
+
+Each model request and command still has a finite deadline. Test-file slices
+reduce the time spent in one command, although a slow individual test can still
+hit its deadline. Resume avoids repeating completed phases and passed slices.
+Override `--max-attempts` (0 to 10) when a slice needs more repair attempts than
+the configured default. If a slice had already used all its attempts, an
+explicit `--resume` starts a fresh bounded repair cycle for that slice.
 
 You can request explicit dependency changes in the copy using repeated
 `--add-dependency NAME@VERSION` and `--remove-dependency NAME` options with

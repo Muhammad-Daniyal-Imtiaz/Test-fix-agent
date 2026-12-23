@@ -545,11 +545,17 @@ def run_command(
     cwd: Path,
     timeout: int,
     env: dict[str, str] | None = None,
+    extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run a command without a shell and always clean up child processes on timeout."""
     started = time.monotonic()
     try:
         argv = _split_command(cmd)
+        if extra_args:
+            if argv and argv[0].lower() == "npm":
+                argv.extend(["--", *extra_args])
+            else:
+                argv.extend(extra_args)
         if os.name == "nt" and argv and argv[0] in {"npm", "npx"}:
             # npm and npx are batch shims on Windows. These commands come from
             # fixed internal strings, so invoke cmd.exe without shell=True.
@@ -686,9 +692,13 @@ def run_tests(
     workspace: Path,
     timeout: int = 180,
     env: dict[str, str] | None = None,
+    test_files: list[str] | None = None,
 ) -> dict[str, Any]:
     command, cwd = detect_test_command(workspace)
-    result = run_command(command, cwd, timeout, env=env)
+    if test_files is None:
+        result = run_command(command, cwd, timeout, env=env)
+    else:
+        result = run_command(command, cwd, timeout, env=env, extra_args=test_files)
     return {"command": command, "cwd": cwd, **result}
 
 

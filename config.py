@@ -28,6 +28,7 @@ class AgentConfig:
     model_fallbacks: tuple[str, ...] = ()
     model_deadline_seconds: int = 900
     repair_deadline_seconds: int = 300
+    max_output_tokens: int = 4096
 
 
 def _int_setting(name: str, default: int, minimum: int = 1) -> int:
@@ -65,6 +66,9 @@ def load_config() -> AgentConfig:
         raise ValueError("ARC_OPENAI_API_MODE must be chat_completions in v1")
 
     primary_model = os.environ["MODEL"].strip()
+    max_output_tokens = _int_setting("MODEL_MAX_OUTPUT_TOKENS", 4096)
+    if max_output_tokens > 32_000:
+        raise ValueError("MODEL_MAX_OUTPUT_TOKENS must be 32000 or less")
     fallbacks = tuple(
         name.strip()
         for name in os.getenv("MODEL_FALLBACKS", "").split(",")
@@ -77,6 +81,7 @@ def load_config() -> AgentConfig:
         model_timeout_seconds=_int_setting("MODEL_TIMEOUT_SECONDS", 300),
         model_deadline_seconds=_int_setting("MODEL_DEADLINE_SECONDS", 900),
         repair_deadline_seconds=_int_setting("REPAIR_DEADLINE_SECONDS", 300),
+        max_output_tokens=max_output_tokens,
         max_total_tokens=_int_setting("MAX_TOTAL_TOKENS", 120_000),
         workspace_root=PROJECT_ROOT,
         model=primary_model,

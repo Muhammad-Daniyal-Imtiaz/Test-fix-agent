@@ -280,6 +280,9 @@ def _fields(before: str | None, after: str | None) -> list[dict[str, Any]]:
 
 def write_changes(root: Path, output: Path, before: dict[str, tuple[str, str | None]],
                   secrets: tuple[str, ...]) -> None:
+    def diff_lines(text: str | None) -> list[str]:
+        return (text or "").replace("\r\n", "\n").splitlines(keepends=True)
+
     after = snapshot(root)
     entries, patches = [], []
     for name in sorted(before.keys() | after.keys()):
@@ -293,8 +296,10 @@ def write_changes(root: Path, output: Path, before: dict[str, tuple[str, str | N
         entries.append(entry)
         if (not old or a is not None) and (not new or b is not None):
             patches.append("".join(difflib.unified_diff(
-                (a or "").splitlines(keepends=True), (b or "").splitlines(keepends=True),
+                diff_lines(a), diff_lines(b),
                 fromfile="a/" + name if old else "/dev/null", tofile="b/" + name if new else "/dev/null")))
     output.mkdir(parents=True, exist_ok=True)
     (output / "summary.json").write_text(json.dumps(redact(entries, secrets), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (output / "changes.patch").write_text(str(redact("\n".join(patches), secrets)), encoding="utf-8")
+    (output / "changes.patch").write_text(
+        str(redact("\n".join(patches), secrets)), encoding="utf-8", newline=""
+    )

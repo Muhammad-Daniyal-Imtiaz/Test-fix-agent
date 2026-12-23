@@ -24,7 +24,7 @@ from bootstrap import bootstrap_tests, snapshot, write_changes
 from checkpoint import RunCheckpoint
 from logger import EventLogger, redact
 from prompts import GENERATION_PROMPT, SYSTEM_PROMPT, build_generation_prompt, build_user_prompt
-from tools import (apply_edits, create_test_files, is_application_source, is_test_path,
+from tools import (apply_edits, create_test_files, is_application_source, is_test_file, is_test_path,
                    list_files, pick_relevant_files, project_summary, read_file, run_command,
                    run_tests, select_generation_files, validate_test_files)
 
@@ -150,13 +150,16 @@ _HEARTBEAT_SECONDS = 30.0
 _MODEL_COOLDOWN_SECONDS = 300.0
 _MODEL_FAILURE_THRESHOLD = 2
 _DEADLINE_COOLDOWN_SECONDS = 1800.0
-_TEST_SETUP_FAILURE_MARKERS = (
-    "missing script: \"test\"", "missing script: 'test'", "no test files found",
-    "no tests found", "failed to load config", "startup error",
-    "could not determine executable to run", "cannot find package 'vitest'",
-    'cannot find package "vitest"', "cannot find package 'jest'", 'cannot find package "jest"',
-    "command not found", "is not recognized as an internal",
-)
+_RUNNER_MISSING_RE = tuple(re.compile(pattern) for pattern in (
+    r"cannot find (?:package|module|preset) ['\"]?(?:vitest|jest|@vitest/[^'\"\s]+|@jest/[^'\"\s]+)",
+    r"(?:^|[\s(])(?:sh|bash|dash|zsh)(?::\s*\d+)?:\s*(?:vitest|jest|npx):\s+not found",
+    r"['\"]?(?:vitest|jest)['\"]?\s+is not recognized as an internal",
+    r"\bcould not determine executable to run\b",
+))
+_SUITE_SETUP_RE = tuple(re.compile(pattern) for pattern in (
+    r"missing script:? ['\"]?test", r"no test files? found", r"no tests? found",
+    r"failed to (?:load|parse|resolve) (?:the )?(?:vitest|jest)? ?config",
+))
 
 _TEST_LIBRARY_IMPORT_RE = re.compile(
     r"""(?:from\s+|require\s*\(\s*|import\s*)['"](?:@testing-library(?:/[^'"]*)?|vitest(?:/[^'"]*)?|@vitest/[^'"]*|jest(?:/[^'"]*)?|@jest/[^'"]*|jsdom(?:/[^'"]*)?)['"]"""
@@ -199,6 +202,14 @@ class _InvalidCompletionError(RuntimeError):
 
 class _ModelDeadlineError(RuntimeError):
     """A model request exceeded its hard wall-clock deadline."""
+
+
+class _TruncatedCompletionError(RuntimeError):
+    """The provider stopped at the requested output-token cap."""
+
+
+class _ResumeStateError(ValueError):
+    """Saved phase state cannot be resumed safely with this invocation."""
 
 
 class _ModelHealth:
@@ -296,6 +307,29 @@ def _stage_deadline(config: AgentConfig, stage: str) -> float:
     return max(deadline, 1.0)
 
 
+_ATTEMPT_FRACTIONS = (0.15, 0.35)
+_MIN_ATTEMPT_SECONDS = 60.0
+
+
+def _attempt_deadline(budget: float, elapsed: float, index: int, others_left: int) -> float:
+    remaining = budget - elapsed
+    if remaining <= 0:
+        return 0.0
+    if index == 0:
+        cap = budget * _ATTEMPT_FRACTIONS[0]
+    elif index == 1:
+        cap = budget * _ATTEMPT_FRACTIONS[1]
+    else:
+        # Share the remaining stage budget among the remaining fallbacks.
+        # The last model receives all remaining time, so a single configured
+        # model is never penalized by the probe ramp.
+        cap = remaining / (others_left + 1)
+    if others_left <= 0:
+        return remaining
+    cap = max(_MIN_ATTEMPT_SECONDS, cap)
+    return max(min(cap, remaining), 0.0)
+
+
 def _call_with_deadline(
     call: Callable[[], Any],
     deadline_seconds: float,
@@ -380,18 +414,27 @@ def _create_completion(
     if health is not None:
         models = health.order(models)
     deadline = _stage_deadline(config, stage)
+    configured_output_cap = getattr(config, "max_output_tokens", 4096)
+    output_cap = configured_output_cap if stage == "Generation" else min(configured_output_cap, 2048)
+    logger.log("MODEL", f"{stage} stage budget {deadline:.0f}s, output cap {output_cap} tokens, order: " + ", ".join(models), attempt=attempt)
     slept = 0.0
     unusable: set[str] = set()
     last_error: Exception | None = None
     for round_index in range(len(_MODEL_RETRY_DELAYS) + 1):
         tried = False
-        for model in models:
+        exhausted = False
+        for index, model in enumerate(models):
             if model in unusable:
                 continue
+            others_left = sum(other not in unusable for other in models[index + 1:])
+            attempt_deadline = _attempt_deadline(deadline, time.monotonic() - started, index, others_left)
+            if attempt_deadline <= 0:
+                exhausted = True
+                break
             tried = True
             logger.log(
                 "MODEL",
-                f"Requesting {stage.lower()} from {model} (hard deadline {deadline:.0f}s)",
+                f"Requesting {stage.lower()} from {model} (attempt deadline {attempt_deadline:.0f}s of {deadline:.0f}s stage budget)",
                 attempt=attempt,
             )
             try:
@@ -401,15 +444,19 @@ def _create_completion(
                         messages=messages,
                         response_format={"type": "json_object"},
                         temperature=0,
+                        max_tokens=output_cap,
                         timeout=config.model_timeout_seconds,
                     ),
-                    deadline_seconds=deadline,
+                    deadline_seconds=attempt_deadline,
                     label=f"{stage.lower()} request to {model}",
                     logger=logger,
                     attempt=attempt,
                 )
                 choices = getattr(completion, "choices", None)
-                content = getattr(getattr(choices[0], "message", None), "content", None) if choices else None
+                choice = choices[0] if choices else None
+                content = getattr(getattr(choice, "message", None), "content", None)
+                if getattr(choice, "finish_reason", None) == "length":
+                    raise _TruncatedCompletionError(f"{model} stopped at the {output_cap}-token output cap")
                 if not isinstance(content, str) or not content.strip():
                     raise _EmptyCompletionError(f"{model} returned no completion content")
                 parsed = parse(completion, content)
@@ -419,7 +466,7 @@ def _create_completion(
                     health.record_success(model)
                 return parsed, completion, duration_ms, served_model
             except (OpenAIError, _EmptyCompletionError, _InvalidCompletionError,
-                    _ModelDeadlineError) as exc:
+                    _ModelDeadlineError, _TruncatedCompletionError) as exc:
                 if isinstance(exc, OpenAIError) and not _is_transient_model_error(exc):
                     raise
                 last_error = exc
@@ -433,6 +480,8 @@ def _create_completion(
                     health.record_failure(model, deadline=deadline_hit)
                 if deadline_hit:
                     outcome = "exceeded its hard deadline"
+                elif isinstance(exc, _TruncatedCompletionError):
+                    outcome = "hit the output-token cap"
                 elif transient:
                     outcome = "failed transiently"
                 else:
@@ -443,7 +492,7 @@ def _create_completion(
                     attempt=attempt,
                     error=str(exc),
                 )
-        if not tried or round_index >= len(_MODEL_RETRY_DELAYS):
+        if exhausted or not tried or round_index >= len(_MODEL_RETRY_DELAYS):
             break
         remaining = sum(model not in unusable for model in models)
         if remaining == 0:
@@ -454,7 +503,7 @@ def _create_completion(
             if isinstance(last_error, OpenAIError) and _is_transient_model_error(last_error)
             else base_delay
         )
-        if slept + delay > _MAX_TOTAL_RETRY_SECONDS:
+        if slept + delay > _MAX_TOTAL_RETRY_SECONDS or time.monotonic() - started + delay >= deadline:
             break
         slept += delay
         logger.log(
@@ -467,7 +516,7 @@ def _create_completion(
         )
         time.sleep(delay)
     hint = (
-        f" Each request is capped at {deadline:.0f}s (MODEL_DEADLINE_SECONDS)."
+        f" The full {stage.lower()} stage is capped at {deadline:.0f}s."
         if isinstance(last_error, _ModelDeadlineError)
         else ""
     )
@@ -608,11 +657,15 @@ def _failure_text(result: dict[str, Any], secrets: tuple[str, ...] = ()) -> str:
     return str(redact("\n".join(safe_lines), secrets))[-12000:]
 
 
-def _test_setup_failure(result: dict[str, Any], output: str) -> bool:
+def _test_setup_failure(result: dict[str, Any], output: str, *, plan_filtered: bool = False) -> bool:
     if result.get("exit_code") in {124, 126, 127}:
         return True
     lowered = output.lower()
-    return any(marker in lowered for marker in _TEST_SETUP_FAILURE_MARKERS)
+    if any(pattern.search(lowered) for pattern in _RUNNER_MISSING_RE):
+        return True
+    if plan_filtered:
+        return False
+    return any(pattern.search(lowered) for pattern in _SUITE_SETUP_RE)
 
 
 def _task_command_env(config: AgentConfig) -> dict[str, str]:
@@ -724,12 +777,18 @@ def _maybe_install(
     logger: EventLogger,
     command_env: dict[str, str],
     secrets: tuple[str, ...],
+    allow_scripts: bool = False,
 ) -> bool:
     package_path = workspace / "package.json"
     if not allow_install or not package_path.is_file() or (workspace / "node_modules").exists():
         return True
-    command = "npm install"
-    logger.log("INSTALL", "Installing task dependencies because --allow-install was set", command=command)
+    command = "npm install" if allow_scripts else "npm install --ignore-scripts"
+    logger.log(
+        "INSTALL",
+        "Installing task dependencies because --allow-install was set"
+        + (" (lifecycle scripts explicitly enabled)" if allow_scripts else " (lifecycle scripts disabled)"),
+        command=command,
+    )
     result = run_command(command, workspace, max(timeout, _MIN_INSTALL_TIMEOUT_SECONDS), env=command_env)
     combined = _failure_text(result, secrets)
     logger.log(
@@ -741,6 +800,10 @@ def _maybe_install(
         error=combined[-4000:] if result["exit_code"] else None,
     )
     return result["exit_code"] == 0
+
+
+def _install_command(args: argparse.Namespace) -> str:
+    return "npm install" if getattr(args, "allow_install_scripts", False) else "npm install --ignore-scripts"
 
 
 def _apply_overrides(config: AgentConfig, args: argparse.Namespace) -> AgentConfig:
@@ -783,6 +846,9 @@ def run_agent(args: argparse.Namespace) -> int:
         return 2
     if getattr(args, "fix_generated", False) and not getattr(args, "generate_tests", False):
         print("--fix-generated requires --generate-tests.", file=sys.stderr)
+        return 2
+    if getattr(args, "allow_install_scripts", False) and not getattr(args, "allow_install", False):
+        print("--allow-install-scripts requires --allow-install.", file=sys.stderr)
         return 2
     try:
         config = _apply_overrides(load_config(), args)
@@ -830,10 +896,20 @@ def run_agent(args: argparse.Namespace) -> int:
     started = time.monotonic()
     exit_code = 1
     try:
+        if getattr(args, "generate_tests", False) and not checkpoint.data.get("generation_requested"):
+            checkpoint.update(generation_requested=True)
         exit_code = _run_workspace(args, config, workspace, logger, checkpoint)
         return exit_code
+    except _ResumeStateError as exc:
+        exit_code = 2
+        logger.log(
+            "FAILED",
+            "Saved run state does not match this invocation; use --reset-run or restore the original options.",
+            error=str(exc),
+        )
+        return exit_code
     except Exception as exc:
-        logger.log("FAILED", "Run stopped; checkpoint saved for resume", error=str(exc))
+        logger.log("FAILED", "Unexpected error; inspect the checkpoint and trace before resuming", error=str(exc))
         return 1
     finally:
         try:
@@ -842,46 +918,134 @@ def run_agent(args: argparse.Namespace) -> int:
         except OSError as exc:
             logger.log("FAILED", "Could not write change report", error=str(exc))
         elapsed = time.monotonic() - started
+        saved_started_at = checkpoint.data.get("started_at")
+        cumulative_elapsed = (
+            max(0.0, time.time() - saved_started_at)
+            if isinstance(saved_started_at, (int, float))
+            else elapsed
+        )
+        total_elapsed = max(elapsed, cumulative_elapsed)
         logger.log(
             "SUMMARY",
-            f"Run finished with exit code {exit_code} after {elapsed:.1f}s",
+            f"Run finished with exit code {exit_code} after {total_elapsed:.1f}s "
+            f"({elapsed:.1f}s this segment; run {checkpoint.data.get('run_id', 'unknown')})",
             exit_code=exit_code,
-            duration_ms=int(elapsed * 1000),
+            duration_ms=int(total_elapsed * 1000),
         )
 
 
 class _RepairTransaction:
-    """Remember original application files so failed repair attempts can be reverted."""
+    """Persist original application files so failed resumed runs can roll back."""
 
-    def __init__(self, workspace: Path, logger: EventLogger) -> None:
+    def __init__(self, workspace: Path, logger: EventLogger, backup_root: Path | None = None) -> None:
         self.workspace = workspace
         self.logger = logger
+        self.backup_root = backup_root
         self.originals: dict[str, bytes] = {}
         self.succeeded = False
 
+    def _backup_path(self, rel: str) -> Path:
+        if self.backup_root is None:
+            raise ValueError("Repair backup path is not configured")
+        root = self.backup_root.resolve()
+        path = (root / rel).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Backup path escapes the run directory: {rel}") from exc
+        return path
+
+    def restore_saved(self) -> None:
+        if self.backup_root is None:
+            return
+        manifest = self.backup_root / "manifest.json"
+        if not manifest.is_file():
+            return
+        try:
+            paths = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise _ResumeStateError(f"Repair rollback manifest is unreadable: {exc}") from exc
+        if not isinstance(paths, list) or any(
+            not isinstance(rel, str) or not is_application_source(rel) for rel in paths
+        ):
+            raise _ResumeStateError("Repair rollback manifest contains an invalid source path")
+        for rel in paths:
+            try:
+                _validate_edit_path(self.workspace, rel)
+            except ValueError as exc:
+                raise _ResumeStateError(f"Repair rollback path is no longer safe: {rel}") from exc
+            saved = self._backup_path(rel)
+            if not saved.is_file():
+                raise _ResumeStateError(f"Repair rollback backup is missing for {rel}")
+            self.originals[rel] = saved.read_bytes()
+        self.succeeded = not self.originals
+
     def track(self, paths: list[str]) -> None:
         self.succeeded = False
+        new_paths = []
         for rel in paths:
+            if not is_application_source(rel):
+                raise ValueError(f"Only application source files can be backed up: {rel}")
             if rel not in self.originals:
-                self.originals[rel] = (self.workspace / rel).read_bytes()
+                target = _validate_edit_path(self.workspace, rel)
+                self.originals[rel] = target.read_bytes()
+                new_paths.append(rel)
+        if new_paths:
+            self._persist()
+
+    def _persist(self) -> None:
+        if self.backup_root is None:
+            return
+        try:
+            for rel, content in self.originals.items():
+                target = self._backup_path(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(target.name + ".tmp")
+                temporary.write_bytes(content)
+                temporary.replace(target)
+            manifest = self.backup_root / "manifest.json"
+            temporary_manifest = manifest.with_suffix(".tmp")
+            temporary_manifest.write_text(
+                json.dumps(sorted(self.originals), indent=2) + "\n", encoding="utf-8"
+            )
+            temporary_manifest.replace(manifest)
+        except (OSError, ValueError) as exc:
+            self.logger.log("FAILED", "Could not persist repair rollback backup", error=str(exc))
+            raise
 
     def commit(self) -> None:
         self.succeeded = True
         self.originals.clear()
+        self.clear_backup()
 
-    def rollback(self) -> None:
+    def clear_backup(self) -> None:
+        if self.backup_root is not None:
+            shutil.rmtree(self.backup_root, ignore_errors=True)
+
+    def rollback(self, *, remove_backup: bool = True) -> bool:
         if self.succeeded or not self.originals:
-            return
+            return True
+        restored = False
         try:
             for rel, content in self.originals.items():
-                (self.workspace / rel).write_bytes(content)
+                _validate_edit_path(self.workspace, rel).write_bytes(content)
+            restored = True
             self.logger.log(
                 "ROLLBACK",
                 "Reverted unvalidated application edits after failed run",
                 changed_files=sorted(self.originals),
             )
-        except OSError as exc:
-            self.logger.log("FAILED", "Could not revert unvalidated application edits", error=str(exc))
+            self.originals.clear()
+        except (OSError, ValueError) as exc:
+            self.logger.log(
+                "FAILED",
+                "Could not revert unvalidated application edits; rollback backup was retained",
+                error=str(exc),
+            )
+        finally:
+            if restored and remove_backup:
+                self.clear_backup()
+        return restored
 
 
 def _run_test_loop(
@@ -915,12 +1079,13 @@ def _run_test_loop(
                 raise ValueError(f"Saved pending edit no longer matches {item.path}")
         start_attempt = int(checkpoint.data.get("pending_attempt", checkpoint.data.get("repair_attempts", 0)))
         checkpoint.update(phase="repair_applied", repair_attempts=start_attempt,
-                          pending_test=True, pending_edits=None, pending_attempt=None)
+                          pending_test=True, repair_validation_pending=True,
+                          pending_edits=None, pending_attempt=None)
         logger.log("RESUME", "Applied saved repair response without another model request",
                    attempt=start_attempt, changed_files=list(dict.fromkeys(written)))
     test_files = [
         path for path in list_files(workspace, limit=5000)
-        if is_test_path(path)
+        if is_test_file(path)
         and not any(part.lower() in {"e2e", "test-e2e", "playwright", "cypress"} for part in Path(path).parts)
         and Path(path).suffix.lower() in {".js", ".jsx", ".ts", ".tsx"}
     ]
@@ -932,12 +1097,14 @@ def _run_test_loop(
     ).hexdigest()
     if checkpoint and checkpoint.data.get("test_plan_hash"):
         if checkpoint.data["test_plan_hash"] != plan_hash:
-            raise ValueError("Test files or slice size changed since checkpoint. Start a fresh run to rebuild the plan.")
+            raise _ResumeStateError(
+                "Test files or slice size changed since checkpoint. Use --reset-run to rebuild the plan."
+            )
     elif checkpoint:
         checkpoint.update(test_plan_hash=plan_hash, slice_index=0)
     slice_index = int(checkpoint.data.get("slice_index", 0)) if checkpoint else 0
     if not 0 <= slice_index <= len(groups):
-        raise ValueError("Saved test slice index is invalid. Start a fresh run.")
+        raise _ResumeStateError("Saved test slice index is invalid. Use --reset-run to start fresh.")
     start_attempt = int(checkpoint.data.get("repair_attempts", 0)) if checkpoint else 0
     if (checkpoint and getattr(args, "resume", False) and config.max_attempts > 0
             and start_attempt >= config.max_attempts):
@@ -948,13 +1115,15 @@ def _run_test_loop(
     attempt = start_attempt
     while slice_index < len(groups):
         if checkpoint:
-            checkpoint.update(phase="tests", pending_test=False, slice_index=slice_index)
+            checkpoint.update(phase="tests", pending_test=True, slice_index=slice_index)
         current_group = groups[slice_index]
         if checkpoint:
-            checkpoint.update(phase="tests", pending_test=False, current_slice=slice_index + 1,
+            checkpoint.update(phase="tests", pending_test=True, current_slice=slice_index + 1,
                               slice_total=len(groups))
         result = run_tests(workspace, config.command_timeout_seconds, env=command_env,
                            test_files=current_group)
+        if checkpoint:
+            checkpoint.update(pending_test=False, last_exit_code=result["exit_code"])
         last_failure = _failure_text(result, (config.api_key,))
         logger.log(
             "TEST",
@@ -967,15 +1136,16 @@ def _run_test_loop(
             error=None if result["exit_code"] == 0 else last_failure[-4000:],
         )
         if result["exit_code"] == 0:
-            repair.commit()
-            logger.log("SUCCESS", "Task tests pass", attempt=attempt)
+            completed_attempt = attempt
             slice_index += 1
             attempt = 0
             if checkpoint:
                 checkpoint.update(phase="tests", pending_test=False, slice_index=slice_index,
-                                  repair_attempts=0)
+                                  repair_attempts=0, repair_validation_pending=False)
+            repair.commit()
+            logger.log("SUCCESS", "Task tests pass", attempt=completed_attempt)
             continue
-        if _test_setup_failure(result, last_failure):
+        if _test_setup_failure(result, last_failure, plan_filtered=current_group is not None):
             if checkpoint:
                 checkpoint.update(phase="test_blocked", pending_test=True,
                                   last_exit_code=result["exit_code"])
@@ -1059,7 +1229,8 @@ def _run_test_loop(
             written = apply_edits(workspace, edit_dicts)
             if checkpoint:
                 checkpoint.update(phase="repair_applied", repair_attempts=next_attempt,
-                                  pending_test=True, pending_edits=None, pending_attempt=None)
+                                  pending_test=True, repair_validation_pending=True,
+                                  pending_edits=None, pending_attempt=None)
             attempt = next_attempt
             logger.log(
                 "EDIT",
@@ -1103,14 +1274,23 @@ def _run_test_loop(
 
 def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Path,
                    logger: EventLogger, checkpoint: RunCheckpoint) -> int:
+    if checkpoint.data.get("legacy_pending_edit_state"):
+        raise _ResumeStateError(
+            "This older checkpoint cannot prove whether pending repair edits were applied. "
+            "Inspect the workspace manually, or use --reset-run."
+        )
     if checkpoint.data.get("phase") == "complete":
+        if checkpoint.data.get("generation_requested") and not checkpoint.data.get("generation_done"):
+            raise _ResumeStateError(
+                "Checkpoint marks an incomplete generation as complete. Use --reset-run to start fresh."
+            )
         logger.log("RESUME", "Run was already complete; no test or model call is needed")
         return 0
     if checkpoint.data.get("bootstrap_install_pending") and not getattr(args, "bootstrap_tests", False):
         if not args.allow_install:
             logger.log("FAILED", "A dependency install is pending; resume with --allow-install")
             return 1
-        command = "npm install --ignore-scripts"
+        command = _install_command(args)
         result = run_command(command, workspace,
                              max(config.command_timeout_seconds, _MIN_INSTALL_TIMEOUT_SECONDS),
                              env=_task_command_env(config))
@@ -1131,7 +1311,7 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
                 if not args.allow_install:
                     logger.log("FAILED", "Use --allow-install to install the changed dependencies")
                     return 1
-                command = "npm install --ignore-scripts"
+                command = _install_command(args)
                 result = run_command(command, workspace,
                                      max(config.command_timeout_seconds, _MIN_INSTALL_TIMEOUT_SECONDS),
                                      env=_task_command_env(config))
@@ -1147,7 +1327,7 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
                 if not args.allow_install:
                     logger.log("FAILED", "Use --allow-install to continue the pending dependency installation")
                     return 1
-                command = "npm install --ignore-scripts"
+                command = _install_command(args)
                 result = run_command(command, workspace,
                                      max(config.command_timeout_seconds, _MIN_INSTALL_TIMEOUT_SECONDS),
                                      env=_task_command_env(config))
@@ -1178,6 +1358,7 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
         logger,
         command_env,
         (config.api_key,),
+        allow_scripts=getattr(args, "allow_install_scripts", False),
     ):
         logger.log("FAILED", "Task dependency installation failed")
         return 1
@@ -1200,8 +1381,8 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
         task_description = checkpoint.data.get("task_description") or requested_description
     if getattr(args, "resume", False) and checkpoint.data.get("task_description") and getattr(args, "description", None) and not getattr(args, "generate_tests", False):
         if args.description != checkpoint.data["task_description"]:
-            logger.log("FAILED", "Resume description differs from the saved task description")
-            return 1
+            logger.log("FAILED", "Resume description differs from the saved task description; use --reset-run to start fresh")
+            return 2
     if not checkpoint.data.get("task_description"):
         checkpoint.update(task_description=requested_description)
     tokens_used = int(checkpoint.data.get("tokens_used", 0))
@@ -1211,7 +1392,7 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
         "MODEL",
         "Model chain: "
         + ", ".join(chain)
-        + f" (hard deadline {config.model_deadline_seconds}s generation, "
+        + f" (stage budget {config.model_deadline_seconds}s generation, "
         + f"{min(config.model_deadline_seconds, config.repair_deadline_seconds)}s repair)",
     )
     cooling = health.cooling(chain)
@@ -1224,15 +1405,15 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
     if checkpoint.data.get("pending_generated_files") and not checkpoint.data.get("generation_done"):
         pending_files = checkpoint.data["pending_generated_files"]
         if checkpoint.data.get("spec_fingerprint") != spec_fingerprint:
-            logger.log("FAILED", "Resume specification differs from the pending generation response")
-            return 1
+            logger.log("FAILED", "Resume specification differs from the pending generation response; use --reset-run to start fresh")
+            return 2
         missing_files = []
         for item in pending_files:
             existing = workspace / item["path"]
             if existing.is_file():
                 if existing.read_text(encoding="utf-8", errors="replace") != item["content"]:
-                    logger.log("FAILED", f"Pending generated file conflicts with workspace: {item['path']}")
-                    return 1
+                    logger.log("FAILED", f"Pending generated file conflicts with workspace: {item['path']}; restore it or use --reset-run")
+                    return 2
             else:
                 missing_files.append(item)
         if missing_files:
@@ -1244,8 +1425,8 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
                    changed_files=[item["path"] for item in pending_files])
     if checkpoint.data.get("generation_done"):
         if getattr(args, "generate_tests", False) and checkpoint.data.get("spec_fingerprint") != spec_fingerprint:
-            logger.log("FAILED", "Resume specification differs from the saved generated tests")
-            return 1
+            logger.log("FAILED", "Resume specification differs from the saved generated tests; use --reset-run to start fresh")
+            return 2
         logger.log("RESUME", "Skipping completed test generation")
     elif getattr(args, "generate_tests", False):
         try:
@@ -1261,16 +1442,68 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
         except Exception as exc:
             logger.log("FAILED", "Test generation failed", error=str(exc))
             return 1
-    repair = _RepairTransaction(workspace, logger)
+    repair = _RepairTransaction(workspace, logger, workspace.parent / "repair-backup")
+    repair.restore_saved()
+    if checkpoint.data.get("rollback_pending"):
+        if checkpoint.data.get("repair_validation_pending") and not repair.originals:
+            raise _ResumeStateError(
+                "Checkpoint requires a rollback but its saved files are missing. Inspect the workspace manually."
+            )
+        if not repair.rollback(remove_backup=False):
+            raise _ResumeStateError(
+                "The previous rollback still cannot restore all files. Check file permissions and resume again."
+            )
+        checkpoint.update(rollback_pending=False, repair_validation_pending=False, pending_test=False)
+        repair.clear_backup()
+    if checkpoint.data.get("repair_validation_pending") and not repair.originals:
+        raise _ResumeStateError(
+            "Checkpoint contains unvalidated repair edits but their rollback backup is missing. "
+            "Inspect the workspace, or use --reset-run."
+        )
+    interrupted = False
     try:
         return _run_test_loop(
             args, config, workspace, logger, client, command_env,
             task_description, tokens_used, repair, health=health,
             checkpoint=checkpoint,
         )
+    except KeyboardInterrupt:
+        interrupted = True
+        if repair.originals:
+            checkpoint.update(repair_validation_pending=True, pending_test=True)
+        logger.log("RESUME", "Interrupted run retained its current repair and rollback backup")
+        raise
     finally:
-        if not repair.succeeded:
-            repair.rollback()
+        if not repair.succeeded and not interrupted:
+            try:
+                checkpoint.update(
+                    rollback_pending=True,
+                    repair_validation_pending=bool(repair.originals),
+                    pending_test=False,
+                )
+            except OSError as exc:
+                logger.log(
+                    "FAILED",
+                    "Could not checkpoint rollback; source edits and backup were retained",
+                    error=str(exc),
+                )
+            else:
+                restored = repair.rollback(remove_backup=False)
+                if restored:
+                    try:
+                        checkpoint.update(
+                            rollback_pending=False,
+                            repair_validation_pending=False,
+                            pending_test=False,
+                        )
+                    except OSError as exc:
+                        logger.log(
+                            "FAILED",
+                            "Rollback completed but checkpoint cleanup failed; backup was retained",
+                            error=str(exc),
+                        )
+                    else:
+                        repair.clear_backup()
 
 
 def parse_args() -> argparse.Namespace:
@@ -1290,7 +1523,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--allow-install",
         action="store_true",
-        help="Allow npm install in the copied workspace when node_modules is absent",
+        help="Allow dependency installation in the copied workspace when required",
+    )
+    parser.add_argument(
+        "--allow-install-scripts",
+        action="store_true",
+        help="Allow npm lifecycle scripts during an explicitly allowed dependency install",
     )
     parser.add_argument("--model", metavar="MODEL", help="Override MODEL for this run only")
     parser.add_argument(
@@ -1304,7 +1542,7 @@ def parse_args() -> argparse.Namespace:
         "--model-deadline-seconds",
         type=int,
         metavar="SECONDS",
-        help="Hard wall-clock cap for each model request (default: MODEL_DEADLINE_SECONDS or 900)",
+        help="Hard wall-clock budget for the full generation stage (default: 900)",
     )
     parser.add_argument("--max-attempts", type=int, metavar="COUNT",
                         help="Set repair attempts per test slice (0 to 10, default from .env)")

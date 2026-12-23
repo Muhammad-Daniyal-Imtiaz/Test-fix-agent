@@ -65,8 +65,9 @@ mappings, and `test/setup.js` supplies common jsdom polyfills (`matchMedia`,
 `scrollTo`, `scrollBy`, `scrollIntoView`, `requestAnimationFrame`,
 `ResizeObserver`, `IntersectionObserver`). Every requested change is validated
 before writing; a conflicting setup file aborts without leaving partial files.
-Bootstrap installs with `npm install --ignore-scripts` when the manifest
-changes, allowing up to 10 minutes for installation. Some applications still
+All dependency installs use `npm install --ignore-scripts` by default, allowing
+up to 10 minutes for installation. Use `--allow-install-scripts` together with
+`--allow-install` only when a dependency needs a lifecycle build step. Some applications still
 need additional mocks for Next.js, WebGL or external services. Those mocks are
 best placed in the generated test with `vi.mock` or `jest.mock` after
 project-specific review.
@@ -97,7 +98,13 @@ current slice index. Use `--slice-size` to choose a different group size. A
 timed-out slice is recorded as blocked and reruns on resume after you adjust
 the command timeout or resolve the setup issue.
 
-Each model request and command still has a finite deadline. Test-file slices
+Each generation or repair stage has one finite wall-clock budget shared across
+models and retry rounds. Within that budget, the first model receives a short
+probe, the second receives a larger window, and remaining time is shared among
+later fallbacks; a single-model chain receives the full budget. The output is
+capped at 4,096 tokens for generation and 2,048 for repair by default. Set
+`MODEL_MAX_OUTPUT_TOKENS` to raise the generation cap (maximum 32,000); repair
+responses remain capped at 2,048. Test-file slices
 reduce the time spent in one command, although a slow individual test can still
 hit its deadline. Resume avoids repeating completed phases and passed slices.
 Override `--max-attempts` (0 to 10) when a slice needs more repair attempts than
@@ -130,9 +137,13 @@ python agent.py --task tasks/task_001 --generate-tests --spec "Clicking Incremen
 
 Each run needs a fresh `runs/<task_id>/workspace`. Preserve or move the previous run before rerunning the same task. Install the task dependencies beforehand or explicitly pass `--allow-install`.
 
-The repair mode only permits edits to selected application files. Existing and generated tests remain fixed, including their assertions. Repair ranks files from error-referenced paths and the import graph of failing tests, and keeps the end of the failure output where stack traces usually appear. If a repair run still fails after edits were applied, those application edits are rolled back so unvalidated changes are not left in the workspace. Repairs that add test-library imports, test globals, or test-environment checks to application code are rejected. Generation rejects skipped or focused tests, obvious unconditional assertions, Testing Library helpers used without an import, `toHaveAttribute` assertions on React event handlers, credentials, paths outside the workspace, undiscoverable test names, and test files that do not import or use an application-source binding. Review generated tests against the specification before relying on them. Static checks cannot guarantee that every assertion captures the intended behavior or that a source change is correct.
+The repair mode only permits edits to selected application files. Existing and generated tests remain fixed, including their assertions. Repair ranks files from error-referenced paths and the import graph of failing tests, and keeps the end of the failure output where stack traces usually appear. If a repair run still fails after edits were applied, those application edits are rolled back so unvalidated changes are not left in the workspace; a stopped process keeps the disk-backed rollback copy for resume. Repairs that add test-library imports, test globals, or test-environment checks to application code are rejected. Generation rejects skipped or focused tests, obvious unconditional assertions, Testing Library helpers used without an import, JSX in `.js` tests, `toHaveAttribute` assertions on React event handlers, credentials, paths outside the workspace, undiscoverable test names, and test files that do not import or use an application-source binding. Review generated tests against the specification before relying on them. Static checks cannot guarantee that every assertion captures the intended behavior or that a source change is correct.
 
-The optional `--allow-install` flag permits `npm install` in the copied workspace when it has no `node_modules` directory. It is off by default. The agent does not install packages in the original task directory.
+The optional `--allow-install` flag permits dependency installation in the
+copied workspace when dependencies are missing or test bootstrap changes its
+manifest. Lifecycle scripts are disabled by default; add
+`--allow-install-scripts` only for dependencies that require them. The agent
+does not install packages in the original task directory.
 
 ## Using OpenRouter
 
@@ -145,9 +156,26 @@ MODEL=z-ai/glm-5.3:free
 MODEL_FALLBACKS=google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,recursive/flint-v1.1:free,liquid/lfm-3-1.7b:free
 ```
 
-Transient model failures (connection errors, timeouts, 429, and 5xx responses) are retried by trying every configured model in order, waiting 5 seconds and then 15 seconds between full passes (honoring `Retry-After`, capped at 30 seconds per wait and 60 seconds of total retry wait). A model that returns empty content, invalid JSON, an invalid edit, or a generated test that fails validation is skipped on later passes and the next fallback model is tried. JSON wrapped in a Markdown fence or short prose is accepted, and paths use normalized forward slashes. Authentication, bad-request, and model-not-found errors are not retried or switched. When every model fails, the run stops with a clear error and a trace.
+Transient model failures (connection errors, timeouts, 429, and 5xx responses)
+are retried within the stage budget, with bounded backoff honoring `Retry-After`
+(capped at 30 seconds per wait and 60 seconds total). A model that returns
+empty content, invalid JSON, an invalid edit, a truncated response, or a
+generated test that fails validation is skipped on later passes and the next
+fallback model is tried. JSON wrapped in a Markdown fence or short prose is
+accepted, and paths use normalized forward slashes. Authentication, bad-request,
+and model-not-found errors are not retried or switched. When every model fails,
+the run stops with a clear error and a trace.
 
-Each model request has a **hard wall-clock deadline** enforced with a watchdog worker, separate from the 300-second SDK read timeout. Generation uses `MODEL_DEADLINE_SECONDS` (default 900); repair uses `REPAIR_DEADLINE_SECONDS` (default 300, capped by the generation value). A slow model cannot stall the run past those caps: when a deadline is hit, the agent logs it and moves to the next model. While a request is still running, a `MODEL Still waiting for ...` heartbeat is logged every 30 seconds so long free-tier waits are visible. Models that fail transiently twice within a run are deprioritized for five minutes; a model that hits a hard deadline is remembered in `runs/.model-health.json` and tried last for the next 30 minutes, so repeated runs do not keep paying for a hung endpoint. A later success clears that record.
+Generation uses one `MODEL_DEADLINE_SECONDS` stage budget (default 900); repair
+uses one `REPAIR_DEADLINE_SECONDS` stage budget (default 300, capped by the
+generation value). The watchdog worker enforces attempt deadlines independently
+of the SDK read timeout. When a model stalls, its probe expires and the agent
+moves to the next model while keeping the full stage bounded. A `MODEL Still
+waiting for ...` heartbeat is logged every 30 seconds. Models that fail
+transiently twice within a run are deprioritized for five minutes; a model that
+hits a hard deadline is remembered in `runs/.model-health.json` and tried last
+for the next 30 minutes, so repeated runs do not keep paying for a hung
+endpoint. A later success clears that record.
 
 Optional per-run overrides (no `.env` edit needed):
 
@@ -162,9 +190,14 @@ python agent.py --task tasks/Developer-Portfolio --model-deadline-seconds 1200
 python agent.py --task tasks/task_001 --fallback recursive/flint-v1.1:free --fallback liquid/lfm-3-1.7b:free
 ```
 
-Integer settings in `.env` are also validated with clear errors: `MODEL_DEADLINE_SECONDS`, `REPAIR_DEADLINE_SECONDS`, `MODEL_TIMEOUT_SECONDS`, `MAX_ATTEMPTS`, `COMMAND_TIMEOUT_SECONDS`, and `MAX_TOTAL_TOKENS`.
+Integer settings in `.env` are also validated with clear errors:
+`MODEL_DEADLINE_SECONDS`, `REPAIR_DEADLINE_SECONDS`, `MODEL_TIMEOUT_SECONDS`,
+`MODEL_MAX_OUTPUT_TOKENS`, `MAX_ATTEMPTS`, `COMMAND_TIMEOUT_SECONDS`, and
+`MAX_TOTAL_TOKENS`.
 
-On the free tier a single hung primary can consume its whole generation deadline before a fallback answers. For a fresh bootstrap + generation run, allow an outer shell timeout of at least 45 minutes, or pin the model that is currently answering with `--model`.
+For a fresh bootstrap + generation run, allow time for dependency installation
+and up to the configured generation budget. To favor a known working endpoint,
+pin it with `--model`.
 
 Use the exact model slug from <https://openrouter.ai/models>. The model must advertise `response_format` support (JSON-object output), since the agent requests strict JSON. Verified free options with JSON mode: `z-ai/glm-5.3:free` (primary), `google/gemma-4-31b-it:free`, `google/gemma-4-26b-a4b-it:free`, and two smaller last-resort fallbacks, `recursive/flint-v1.1:free` and `liquid/lfm-3-1.7b:free` (verified live end-to-end, but slower). Free endpoints can also return transient `429` provider errors from overloaded shared pools; when every model fails, the run stops with a clear error and a trace. Free variants are limited to about 20 requests/minute and 50 requests/day (1000/day after buying at least $10 in credits); the agent uses at most 4 successful model responses per run (1 generation + up to 3 repairs). Get a key at <https://openrouter.ai/keys>. Only the values in `.env` need to change; `ARC_OPENAI_API_MODE=chat_completions` stays the same.
 
@@ -174,10 +207,10 @@ Create a new directory under `tasks/` containing a `package.json` and your React
 
 ## Safety limits
 
-- At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout, a 300-second model read timeout, a 900-second hard generation deadline and a 300-second hard repair deadline per model request. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per request. The trace ends with a `SUMMARY` event giving the exit code and total elapsed time.
+- At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout, a 300-second model read timeout, a 900-second generation-stage budget and a 300-second repair-stage budget. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per stage. The trace ends with a `SUMMARY` event giving the exit code, total elapsed time across resumed segments, and run ID.
 - In repair mode, test files are supplied as read-only context; the model may edit only application source files, so test assertions and configuration remain unchanged.
 - A 120,000-token combined input and output budget; the run stops if observed usage exceeds it.
 - Model edits must target supplied files and replace an exact, unique text segment. Before accepting a repair, the agent rejects edits that try to satisfy tests by importing test libraries, assigning Testing Library helpers onto globals, or detecting Vitest/Jest environments in application code. Applied edits are rolled back if the run ultimately fails, and file line endings are preserved. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it. Up to 8 context files are sent for repair.
 - Test commands are forced out of Vitest/Jest watch mode. Commands run without a shell, and a timed-out command has its entire child-process tree terminated. Console output replaces characters unsupported by the terminal encoding while the JSONL trace stays UTF-8.
-- `.env` files, lockfiles, `node_modules`, `.git`, and `.next` are excluded or protected. API keys are never included in prompts and are redacted from trace and console output.
+- `.env` files, lockfiles, `node_modules`, `.git`, and `.next` are excluded or protected. API keys are never included in prompts and are redacted from trace and console output. Dependency lifecycle scripts remain disabled unless `--allow-install-scripts` is explicitly passed with `--allow-install`.
 - No automatic commit or push. The JSONL trace is written to `runs/<task_id>/trace.jsonl`.

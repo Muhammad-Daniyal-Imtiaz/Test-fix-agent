@@ -80,6 +80,7 @@ _NON_APP_NAME_RE = re.compile(
     r"(?:^|[.-])(?:test|tests|testing|mock|mocks|setup)(?:[.-]|$)", re.IGNORECASE
 )
 _GENERATED_TEST_NAME_RE = re.compile(r"\.(?:test|spec)\.(?:js|jsx|ts|tsx)$", re.IGNORECASE)
+_JSX_IN_JS_RE = re.compile(r"(?:=>\s*|\breturn\s*|[=(]\s*)<\s*(?:[A-Za-z][\w.-]*\b|>)")
 
 
 def is_generated_test_path(path: str) -> bool:
@@ -412,6 +413,8 @@ def _missing_testing_library_imports(content: str) -> list[str]:
 def _validate_test_file_content(rel: str, content: str) -> None:
     if not content.strip() or len(content) > 30000:
         raise ValueError(f"Invalid generated test size: {rel}")
+    if Path(rel).suffix.lower() == ".js" and _JSX_IN_JS_RE.search(content):
+        raise ValueError(f"Generated .js test contains JSX; use a .jsx or .tsx filename: {rel}")
     if re.search(
         r"\b(?:it|test|describe)\s*\.\s*(?:skip|only|todo|failing)\b"
         r"|\b(?:xit|xtest|xdescribe|fit|fdescribe)\s*\(",
@@ -754,7 +757,7 @@ def list_files(root: Path, limit: int = 200, ignore: set[str] | None = None) -> 
 
 
 def apply_edits(root: Path, edits: list[dict[str, str]]) -> list[str]:
-    """Validate all exact replacements, then write changed files under root."""
+    """Validate exact replacements and enforce the application-source policy."""
     prepared: dict[Path, str] = {}
     for edit in edits:
         if set(edit) != {"path", "old_text", "new_text"}:
@@ -765,6 +768,8 @@ def apply_edits(root: Path, edits: list[dict[str, str]]) -> list[str]:
         if not isinstance(rel_path, str) or not isinstance(old_text, str) or not isinstance(new_text, str):
             raise ValueError("Edit path and text fields must be strings")
         path = _validate_edit_path(root, rel_path)
+        if not is_application_source(rel_path):
+            raise ValueError(f"Only application source files may be edited: {rel_path}")
         current = prepared.get(path)
         if current is None:
             if not path.is_file():

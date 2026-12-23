@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+import uuid
 from pathlib import Path
 from typing import Any
+
+
+CHECKPOINT_VERSION = 2
 
 
 def directory_fingerprint(root: Path) -> str:
@@ -29,7 +34,9 @@ class RunCheckpoint:
     @classmethod
     def create(cls, path: Path, source: Path) -> "RunCheckpoint":
         obj = cls(path, {
-            "version": 1,
+            "version": CHECKPOINT_VERSION,
+            "run_id": uuid.uuid4().hex,
+            "started_at": time.time(),
             "source_fingerprint": directory_fingerprint(source),
             "phase": "copied",
             "bootstrap_install_pending": False,
@@ -38,6 +45,9 @@ class RunCheckpoint:
             "tokens_used": 0,
             "repair_attempts": 0,
             "pending_test": False,
+            "generation_requested": False,
+            "repair_validation_pending": False,
+            "rollback_pending": False,
         })
         obj.save()
         return obj
@@ -47,10 +57,27 @@ class RunCheckpoint:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("Checkpoint must contain a JSON object")
-        if data.get("version") != 1:
+        version = data.get("version")
+        if version not in {1, CHECKPOINT_VERSION}:
             raise ValueError("Unsupported checkpoint version")
         if data.get("source_fingerprint") != directory_fingerprint(source):
             raise ValueError("Source task changed since the saved run. Start a fresh run.")
+        if version == 1:
+            data["version"] = CHECKPOINT_VERSION
+            data.setdefault("run_id", uuid.uuid4().hex)
+            data.setdefault("started_at", time.time())
+            data.setdefault("generation_requested", bool(data.get("generation_done")))
+            data.setdefault(
+                "repair_validation_pending",
+                bool(data.get("repair_attempts", 0))
+                and data.get("phase") in {"repair_applied", "tests", "test_blocked"},
+            )
+            data.setdefault("rollback_pending", False)
+            if data.get("phase") == "repair_response" and data.get("pending_edits"):
+                data["legacy_pending_edit_state"] = True
+            migrated = cls(path, data)
+            migrated.save()
+            return migrated
         return cls(path, data)
 
     def save(self) -> None:

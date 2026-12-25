@@ -92,21 +92,38 @@ specification:
   --spec "The navigation displays links to the portfolio sections." --fix-generated
 ```
 
-When more than eight unit test files are present, the runner uses test file
-slices (eight files by default), verifies one slice at a time and stores the
-current slice index. Use `--slice-size` to choose a different group size. A
-timed-out slice is recorded as blocked and reruns on resume after you adjust
-the command timeout or resolve the setup issue.
+When more than eight runnable unit test files are present, the runner uses
+test file slices (eight files by default), verifies one slice at a time and
+stores the current slice index. Files under `__tests__` directories are
+included only when they are named as tests or declare tests, so setup and
+helper modules do not enter the plan, and E2E spec directories are skipped. Use
+`--slice-size` to choose a different group size. A slice that runs cleanly but
+collects no tests is skipped only when it is a filtered slice with no pending
+repair edits; a timed-out slice or a hard command/setup failure is recorded as
+blocked and reruns on resume after you adjust the command timeout or resolve
+the setup issue. An unfiltered suite that collects no tests is also blocked, as
+is the final filtered slice when every slice has reported no tests; an
+all-empty plan never reports success. Because the test plan is hashed into the
+checkpoint, resuming a run created with a different test plan requires
+`--reset-run`.
 
 Each generation or repair stage has one finite wall-clock budget shared across
 models and retry rounds. Within that budget, the first model receives a short
 probe, the second receives a larger window, and remaining time is shared among
-later fallbacks; a single-model chain receives the full budget. The output is
-capped at 4,096 tokens for generation and 2,048 for repair by default. Set
-`MODEL_MAX_OUTPUT_TOKENS` to raise the generation cap (maximum 32,000); repair
-responses remain capped at 2,048. Test-file slices
-reduce the time spent in one command, although a slow individual test can still
-hit its deadline. Resume avoids repeating completed phases and passed slices.
+later fallbacks; a single-model chain receives the full budget. Repair model
+requests share one `REPAIR_DEADLINE_SECONDS` budget across attempts in the test
+loop, rather than receiving a fresh budget per attempt. Generation output is
+capped at 32,000 tokens by default (the maximum), and `MODEL_MAX_OUTPUT_TOKENS`
+can lower that starting cap (maximum 32,000). Repair requests start capped at
+2,048 tokens, or at `MODEL_MAX_OUTPUT_TOKENS` when it is lower. A model that
+hits its cap (`finish_reason` is `length`) is retried with a doubled cap while
+retry rounds remain rather than being discarded immediately; with two retry
+rounds, a repair cap can grow at most twice (2,048 to 4,096 to 8,192 by
+default), and a generation cap already at 32,000 cannot grow further. If
+responses still stop at the cap, reduce hidden reasoning so the JSON fits.
+Test-file slices reduce the time spent in one command, although a slow
+individual test can still hit its deadline. Resume avoids repeating completed
+phases and passed slices.
 Override `--max-attempts` (0 to 10) when a slice needs more repair attempts than
 the configured default. If a slice had already used all its attempts, an
 explicit `--resume` starts a fresh bounded repair cycle for that slice.
@@ -159,12 +176,17 @@ MODEL_FALLBACKS=google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,recurs
 Transient model failures (connection errors, timeouts, 429, and 5xx responses)
 are retried within the stage budget, with bounded backoff honoring `Retry-After`
 (capped at 30 seconds per wait and 60 seconds total). A model that returns
-empty content, invalid JSON, an invalid edit, a truncated response, or a
-generated test that fails validation is skipped on later passes and the next
-fallback model is tried. JSON wrapped in a Markdown fence or short prose is
-accepted, and paths use normalized forward slashes. Authentication, bad-request,
-and model-not-found errors are not retried or switched. When every model fails,
-the run stops with a clear error and a trace.
+empty content, invalid JSON, an invalid edit, or a generated test that fails
+validation is skipped on later passes and the next fallback model is tried. A
+response that stops at the output-token cap (`finish_reason` is `length`) is
+retried with a doubled output cap when retry rounds remain; if generation
+still stops, the error names `MODEL_MAX_OUTPUT_TOKENS`, while a repair cap
+error reports the repair cap reached and the retry ceiling. The trace also
+records content characters per output token so hidden reasoning is visible.
+JSON wrapped in a Markdown fence or short prose is accepted, and paths use
+normalized forward slashes. Authentication, bad-request, and model-not-found
+errors are not retried or switched. When every model fails, the run stops with
+a clear error and a trace.
 
 Generation uses one `MODEL_DEADLINE_SECONDS` stage budget (default 900); repair
 uses one `REPAIR_DEADLINE_SECONDS` stage budget (default 300, capped by the
@@ -180,15 +202,29 @@ endpoint. A later success clears that record.
 Optional per-run overrides (no `.env` edit needed):
 
 ```powershell
-# Pin a working model and skip dead free endpoints for this run
+# Pin one working model for this run (ignores .env fallbacks and uses the full budget)
 python agent.py --task tasks/task_001 --model recursive/flint-v1.1:free
 
 # Give generation a longer hard cap (for example 20 minutes)
 python agent.py --task tasks/Developer-Portfolio --model-deadline-seconds 1200
 
-# Replace the fallback list for this run
+# Pin a model with an explicit fallback chain
+python agent.py --task tasks/task_001 --model recursive/flint-v1.1:free `
+  --fallback liquid/lfm-3-1.7b:free
+
+# Replace the fallback list while keeping the configured primary model
 python agent.py --task tasks/task_001 --fallback recursive/flint-v1.1:free --fallback liquid/lfm-3-1.7b:free
 ```
+
+An explicit `--model` without `--fallback` replaces the `.env` fallback chain,
+so the pinned endpoint receives the entire stage budget. Add one or more
+`--fallback` options with `--model` when an explicit chain is wanted. A
+multi-model chain divides the stage budget among its models, so a slow endpoint
+can be reached too late or with too little time. The example five-model chain
+at the default 900-second generation budget gives late fallbacks only a share
+of the stage; for a slow endpoint such as FLINT, pin it with `--model` (and, for
+a longer generation, raise `--model-deadline-seconds`) instead of relying on
+the default chain.
 
 Integer settings in `.env` are also validated with clear errors:
 `MODEL_DEADLINE_SECONDS`, `REPAIR_DEADLINE_SECONDS`, `MODEL_TIMEOUT_SECONDS`,
@@ -207,10 +243,10 @@ Create a new directory under `tasks/` containing a `package.json` and your React
 
 ## Safety limits
 
-- At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout, a 300-second model read timeout, a 900-second generation-stage budget and a 300-second repair-stage budget. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per stage. The trace ends with a `SUMMARY` event giving the exit code, total elapsed time across resumed segments, and run ID.
+- At most three model repair attempts and one generation request, with a 180-second test-command timeout, up to a 600-second dependency install timeout, a 300-second model read timeout, a 900-second generation-stage budget and a 300-second repair-stage budget shared across model repair requests in the test loop. Transient model errors follow the bounded retry and fallback policy above; total retry waiting is capped at 60 seconds per stage. The trace ends with a `SUMMARY` event giving the exit code, total active elapsed time across resumed segments (downtime excluded), and run ID.
 - In repair mode, test files are supplied as read-only context; the model may edit only application source files, so test assertions and configuration remain unchanged.
 - A 120,000-token combined input and output budget; the run stops if observed usage exceeds it.
-- Model edits must target supplied files and replace an exact, unique text segment. Before accepting a repair, the agent rejects edits that try to satisfy tests by importing test libraries, assigning Testing Library helpers onto globals, or detecting Vitest/Jest environments in application code. Applied edits are rolled back if the run ultimately fails, and file line endings are preserved. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it. Up to 8 context files are sent for repair.
+- Model edits must target supplied files and replace an exact, unique text segment. Before accepting a repair, the agent rejects edits that try to satisfy tests by importing test libraries, assigning Testing Library helpers onto globals, or detecting Vitest/Jest environments in application code. Applied edits are rolled back if the run ultimately fails, and file line endings are preserved. A rollback backup from a slice already recorded as passing is discarded on resume rather than reverting validated edits. Model edits and optional dependency installation happen only in the copied task workspace; the required JSONL trace is kept alongside it. Up to 8 context files are sent for repair.
 - Test commands are forced out of Vitest/Jest watch mode. Commands run without a shell, and a timed-out command has its entire child-process tree terminated. Console output replaces characters unsupported by the terminal encoding while the JSONL trace stays UTF-8.
 - `.env` files, lockfiles, `node_modules`, `.git`, and `.next` are excluded or protected. API keys are never included in prompts and are redacted from trace and console output. Dependency lifecycle scripts remain disabled unless `--allow-install-scripts` is explicitly passed with `--allow-install`.
 - No automatic commit or push. The JSONL trace is written to `runs/<task_id>/trace.jsonl`.

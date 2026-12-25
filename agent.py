@@ -19,14 +19,20 @@ from typing import Any, Callable
 from openai import APIConnectionError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field
 
-from config import AgentConfig, load_config
+from config import (
+    AgentConfig,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    MAX_OUTPUT_TOKENS_LIMIT,
+    load_config,
+)
 from bootstrap import bootstrap_tests, snapshot, write_changes
 from checkpoint import RunCheckpoint
 from logger import EventLogger, redact
 from prompts import GENERATION_PROMPT, SYSTEM_PROMPT, build_generation_prompt, build_user_prompt
-from tools import (apply_edits, create_test_files, is_application_source, is_test_file, is_test_path,
+from tools import (apply_edits, create_test_files, is_application_source, is_test_path,
                    list_files, pick_relevant_files, project_summary, read_file, run_command,
-                   run_tests, select_generation_files, validate_test_files)
+                   run_tests, runnable_test_files, select_generation_files, validate_test_files,
+                   _validate_edit_path)
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.IGNORECASE | re.DOTALL)
@@ -156,10 +162,21 @@ _RUNNER_MISSING_RE = tuple(re.compile(pattern) for pattern in (
     r"['\"]?(?:vitest|jest)['\"]?\s+is not recognized as an internal",
     r"\bcould not determine executable to run\b",
 ))
+# Hard setup failures mean the command or suite could not start at all, so no
+# application edit can fix them and slicing does not make them app failures.
 _SUITE_SETUP_RE = tuple(re.compile(pattern) for pattern in (
-    r"missing script:? ['\"]?test", r"no test files? found", r"no tests? found",
+    r"missing script:? ['\"]?test",
     r"failed to (?:load|parse|resolve) (?:the )?(?:vitest|jest)? ?config",
+    r"\bstartup error\b",
 ))
+# "Executed normally and collected nothing" is only a planning outcome for a
+# filtered slice; for an unfiltered suite it means the setup is wrong.
+_EMPTY_SUITE_RE = tuple(re.compile(pattern) for pattern in (
+    r"\bno test files? found\b",
+    r"\bno tests? found\b",
+    r"\b0 tests? (?:found|ran|run|collected|executed)\b",
+))
+_REPAIR_OUTPUT_CAP = 2048
 
 _TEST_LIBRARY_IMPORT_RE = re.compile(
     r"""(?:from\s+|require\s*\(\s*|import\s*)['"](?:@testing-library(?:/[^'"]*)?|vitest(?:/[^'"]*)?|@vitest/[^'"]*|jest(?:/[^'"]*)?|@jest/[^'"]*|jsdom(?:/[^'"]*)?)['"]"""
@@ -407,19 +424,41 @@ def _create_completion(
     parse: Callable[[Any, str], Any],
     attempt: int | None = None,
     health: _ModelHealth | None = None,
+    budget_seconds: float | None = None,
 ) -> tuple[Any, Any, int, str]:
     """Call the model, retrying transient failures and switching to fallback models."""
     started = time.monotonic()
     models = (config.model, *config.model_fallbacks)
     if health is not None:
         models = health.order(models)
-    deadline = _stage_deadline(config, stage)
-    configured_output_cap = getattr(config, "max_output_tokens", 4096)
-    output_cap = configured_output_cap if stage == "Generation" else min(configured_output_cap, 2048)
-    logger.log("MODEL", f"{stage} stage budget {deadline:.0f}s, output cap {output_cap} tokens, order: " + ", ".join(models), attempt=attempt)
+    deadline = (
+        float(budget_seconds)
+        if budget_seconds is not None
+        else _stage_deadline(config, stage)
+    )
+    deadline = max(deadline, 1.0)
+    configured_output_cap = int(
+        getattr(config, "max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS)
+    )
+    configured_output_cap = min(
+        max(configured_output_cap, 1), MAX_OUTPUT_TOKENS_LIMIT
+    )
+    output_cap = (
+        configured_output_cap
+        if stage == "Generation"
+        else min(configured_output_cap, _REPAIR_OUTPUT_CAP)
+    )
+    logger.log(
+        "MODEL",
+        f"{stage} stage budget {deadline:.0f}s, output cap {output_cap} tokens, order: "
+        + ", ".join(models),
+        attempt=attempt,
+    )
     slept = 0.0
     unusable: set[str] = set()
+    model_cap: dict[str, int] = {}
     last_error: Exception | None = None
+    last_truncated_cap: int | None = None
     for round_index in range(len(_MODEL_RETRY_DELAYS) + 1):
         tried = False
         exhausted = False
@@ -431,20 +470,21 @@ def _create_completion(
             if attempt_deadline <= 0:
                 exhausted = True
                 break
+            cap = model_cap.get(model, output_cap)
             tried = True
             logger.log(
                 "MODEL",
-                f"Requesting {stage.lower()} from {model} (attempt deadline {attempt_deadline:.0f}s of {deadline:.0f}s stage budget)",
+                f"Requesting {stage.lower()} from {model} (attempt deadline {attempt_deadline:.0f}s of {deadline:.0f}s stage budget; output cap {cap} tokens)",
                 attempt=attempt,
             )
             try:
                 completion = _call_with_deadline(
-                    lambda chosen=model: client.chat.completions.create(
+                    lambda chosen=model, chosen_cap=cap: client.chat.completions.create(
                         model=chosen,
                         messages=messages,
                         response_format={"type": "json_object"},
                         temperature=0,
-                        max_tokens=output_cap,
+                        max_tokens=chosen_cap,
                         timeout=config.model_timeout_seconds,
                     ),
                     deadline_seconds=attempt_deadline,
@@ -454,14 +494,29 @@ def _create_completion(
                 )
                 choices = getattr(completion, "choices", None)
                 choice = choices[0] if choices else None
+                finish_reason = getattr(choice, "finish_reason", None)
                 content = getattr(getattr(choice, "message", None), "content", None)
-                if getattr(choice, "finish_reason", None) == "length":
-                    raise _TruncatedCompletionError(f"{model} stopped at the {output_cap}-token output cap")
+                if finish_reason == "length":
+                    raise _TruncatedCompletionError(
+                        f"{model} stopped at the {cap}-token output cap"
+                    )
                 if not isinstance(content, str) or not content.strip():
                     raise _EmptyCompletionError(f"{model} returned no completion content")
                 parsed = parse(completion, content)
                 duration_ms = int((time.monotonic() - started) * 1000)
                 served_model = str(getattr(completion, "model", None) or model)
+                _, outputs, _ = _usage_counts(completion)
+                if outputs:
+                    # A very low ratio means the provider spends output tokens on
+                    # content the caller never sees (hidden reasoning).
+                    logger.log(
+                        "MODEL",
+                        f"{served_model} produced {len(content)} content chars from "
+                        f"{outputs} output tokens "
+                        f"({len(content) / outputs:.2f} chars/token, "
+                        f"finish_reason={finish_reason})",
+                        attempt=attempt,
+                    )
                 if health is not None:
                     health.record_success(model)
                 return parsed, completion, duration_ms, served_model
@@ -471,17 +526,37 @@ def _create_completion(
                     raise
                 last_error = exc
                 deadline_hit = isinstance(exc, _ModelDeadlineError)
+                truncated = isinstance(exc, _TruncatedCompletionError)
                 transient = isinstance(exc, OpenAIError) and _is_transient_model_error(exc)
-                if not transient:
+                current_cap = model_cap.get(model, output_cap)
+                retried_at_cap = (
+                    truncated
+                    and current_cap < MAX_OUTPUT_TOKENS_LIMIT
+                    and round_index < len(_MODEL_RETRY_DELAYS)
+                )
+                if retried_at_cap:
+                    # Truncation is a cap problem, not a model defect: raise the
+                    # cap instead of abandoning the model for the whole stage.
+                    model_cap[model] = min(
+                        current_cap * 2, MAX_OUTPUT_TOKENS_LIMIT
+                    )
+                elif not transient:
                     # A temperature-0 model that returned invalid JSON/empty content
                     # would likely repeat it on another round; skip it next time.
                     unusable.add(model)
+                if truncated:
+                    last_truncated_cap = current_cap
                 if health is not None and (transient or deadline_hit):
                     health.record_failure(model, deadline=deadline_hit)
                 if deadline_hit:
                     outcome = "exceeded its hard deadline"
-                elif isinstance(exc, _TruncatedCompletionError):
-                    outcome = "hit the output-token cap"
+                elif truncated and retried_at_cap:
+                    outcome = (
+                        f"hit the {current_cap}-token output cap; retrying at "
+                        f"{model_cap[model]} tokens"
+                    )
+                elif truncated:
+                    outcome = f"hit the {current_cap}-token output cap and cannot be retried"
                 elif transient:
                     outcome = "failed transiently"
                 else:
@@ -515,11 +590,35 @@ def _create_completion(
             error=str(last_error),
         )
         time.sleep(delay)
-    hint = (
-        f" The full {stage.lower()} stage is capped at {deadline:.0f}s."
-        if isinstance(last_error, _ModelDeadlineError)
-        else ""
-    )
+    if isinstance(last_error, _ModelDeadlineError):
+        hint = f" The full {stage.lower()} stage is capped at {deadline:.0f}s."
+    elif isinstance(last_error, _TruncatedCompletionError) and last_truncated_cap is not None:
+        if last_truncated_cap >= MAX_OUTPUT_TOKENS_LIMIT:
+            hint = (
+                f" Output stopped at the {MAX_OUTPUT_TOKENS_LIMIT}-token cap, which "
+                "is already the maximum; the model may be spending tokens on "
+                "hidden reasoning."
+            )
+        elif stage == "Generation":
+            hint = (
+                f" Output stopped at the {last_truncated_cap}-token cap; raise "
+                f"MODEL_MAX_OUTPUT_TOKENS up to {MAX_OUTPUT_TOKENS_LIMIT} or "
+                "reduce hidden reasoning."
+            )
+        else:
+            repair_ceiling = min(
+                MAX_OUTPUT_TOKENS_LIMIT,
+                output_cap * (2 ** len(_MODEL_RETRY_DELAYS)),
+            )
+            hint = (
+                f" Output stopped at the {last_truncated_cap}-token repair cap. "
+                f"Repair requests start at {output_cap} tokens and can double "
+                f"only across {len(_MODEL_RETRY_DELAYS)} retry rounds "
+                f"(ceiling {repair_ceiling}); reduce hidden reasoning so the "
+                "JSON response fits."
+            )
+    else:
+        hint = ""
     raise ModelUnavailableError(
         f"All configured models failed for {stage.lower()} ({', '.join(models)}). "
         f"Last error: {last_error}{hint}"
@@ -657,15 +756,26 @@ def _failure_text(result: dict[str, Any], secrets: tuple[str, ...] = ()) -> str:
     return str(redact("\n".join(safe_lines), secrets))[-12000:]
 
 
-def _test_setup_failure(result: dict[str, Any], output: str, *, plan_filtered: bool = False) -> bool:
+def _classify_test_failure(
+    result: dict[str, Any], output: str, *, plan_filtered: bool
+) -> str:
+    """Classify a failing test command as 'runner', 'empty', or 'app'.
+
+    'runner' means the command or suite could not execute or is misconfigured,
+    which no application edit can fix. 'empty' means a filtered slice executed
+    and collected no tests, which is a planning outcome for that slice. Anything
+    else is treated as an application failure the model may repair.
+    """
     if result.get("exit_code") in {124, 126, 127}:
-        return True
+        return "runner"
     lowered = output.lower()
     if any(pattern.search(lowered) for pattern in _RUNNER_MISSING_RE):
-        return True
-    if plan_filtered:
-        return False
-    return any(pattern.search(lowered) for pattern in _SUITE_SETUP_RE)
+        return "runner"
+    if any(pattern.search(lowered) for pattern in _SUITE_SETUP_RE):
+        return "runner"
+    if any(pattern.search(lowered) for pattern in _EMPTY_SUITE_RE):
+        return "empty" if plan_filtered else "runner"
+    return "app"
 
 
 def _task_command_env(config: AgentConfig) -> dict[str, str]:
@@ -744,6 +854,7 @@ def _request_edit(
     attempt: int,
     project: dict[str, object] | None = None,
     health: _ModelHealth | None = None,
+    budget_seconds: float | None = None,
 ) -> tuple[ModelResponse, tuple[int, int, int], int, str]:
     def parse_repair(completion: Any, content: str) -> ModelResponse:
         response = _parse_model_response(completion, content)
@@ -766,6 +877,7 @@ def _request_edit(
             {"role": "user", "content": prompt},
         ],
         health=health,
+        budget_seconds=budget_seconds,
     )
     return parsed, _usage_counts(completion), duration_ms, served_model
 
@@ -808,13 +920,19 @@ def _install_command(args: argparse.Namespace) -> str:
 
 def _apply_overrides(config: AgentConfig, args: argparse.Namespace) -> AgentConfig:
     """Apply per-run model overrides without editing .env."""
-    model = (getattr(args, "model", None) or "").strip() or config.model
+    explicit_model = (getattr(args, "model", None) or "").strip()
+    model = explicit_model or config.model
     supplied_fallbacks = getattr(args, "fallback", None)
     if supplied_fallbacks:
         cleaned = tuple(
             name.strip() for name in supplied_fallbacks if name and name.strip()
         )
         fallbacks = cleaned
+    elif explicit_model:
+        # An explicit --model pin means "use this endpoint". Inheriting .env
+        # fallbacks would demote the pinned model to a short probe window and
+        # spend the stage budget on models the operator just replaced.
+        fallbacks = ()
     else:
         fallbacks = config.model_fallbacks
     # Never repeat the primary model in the fallback chain.
@@ -918,13 +1036,21 @@ def run_agent(args: argparse.Namespace) -> int:
         except OSError as exc:
             logger.log("FAILED", "Could not write change report", error=str(exc))
         elapsed = time.monotonic() - started
-        saved_started_at = checkpoint.data.get("started_at")
-        cumulative_elapsed = (
-            max(0.0, time.time() - saved_started_at)
-            if isinstance(saved_started_at, (int, float))
-            else elapsed
-        )
-        total_elapsed = max(elapsed, cumulative_elapsed)
+        try:
+            previous_active = max(
+                0.0, float(checkpoint.data.get("active_seconds", 0.0) or 0.0)
+            )
+        except (TypeError, ValueError):
+            previous_active = 0.0
+        try:
+            checkpoint.update(active_seconds=previous_active + elapsed)
+        except OSError as exc:
+            logger.log(
+                "FAILED",
+                "Could not record active elapsed time in the checkpoint",
+                error=str(exc),
+            )
+        total_elapsed = previous_active + elapsed
         logger.log(
             "SUMMARY",
             f"Run finished with exit code {exit_code} after {total_elapsed:.1f}s "
@@ -955,8 +1081,16 @@ class _RepairTransaction:
             raise ValueError(f"Backup path escapes the run directory: {rel}") from exc
         return path
 
-    def restore_saved(self) -> None:
+    def restore_saved(self, *, pending: bool = True) -> None:
         if self.backup_root is None:
+            return
+        if not pending:
+            # No validation, rollback, or unapplied pending edit is waiting on
+            # this backup. It is stale from an already-recorded pass or
+            # rollback; keeping it would later revert validated edits.
+            self.originals.clear()
+            self.succeeded = True
+            self.clear_backup()
             return
         manifest = self.backup_root / "manifest.json"
         if not manifest.is_file():
@@ -1076,19 +1210,14 @@ def _run_test_loop(
             elif not item.new_text or item.new_text in current:
                 written.append(item.path)
             else:
-                raise ValueError(f"Saved pending edit no longer matches {item.path}")
+                raise _ResumeStateError(f"Saved pending edit no longer matches {item.path}")
         start_attempt = int(checkpoint.data.get("pending_attempt", checkpoint.data.get("repair_attempts", 0)))
         checkpoint.update(phase="repair_applied", repair_attempts=start_attempt,
                           pending_test=True, repair_validation_pending=True,
                           pending_edits=None, pending_attempt=None)
         logger.log("RESUME", "Applied saved repair response without another model request",
                    attempt=start_attempt, changed_files=list(dict.fromkeys(written)))
-    test_files = [
-        path for path in list_files(workspace, limit=5000)
-        if is_test_file(path)
-        and not any(part.lower() in {"e2e", "test-e2e", "playwright", "cypress"} for part in Path(path).parts)
-        and Path(path).suffix.lower() in {".js", ".jsx", ".ts", ".tsx"}
-    ]
+    test_files = runnable_test_files(workspace, limit=5000)
     slice_size = max(1, int(getattr(args, "slice_size", 8)))
     groups = [test_files[i:i + slice_size] for i in range(0, len(test_files), slice_size)] if len(test_files) > slice_size else [None]
     effective_slice_size = slice_size if len(test_files) > slice_size else None
@@ -1113,6 +1242,9 @@ def _run_test_loop(
         start_attempt = 0
         checkpoint.update(repair_attempts=0)
     attempt = start_attempt
+    observed_tests = bool(checkpoint.data.get("observed_tests", False)) if checkpoint else False
+    repair_budget = max(0.0, _stage_deadline(config, "Repair"))
+    repair_remaining = repair_budget
     while slice_index < len(groups):
         if checkpoint:
             checkpoint.update(phase="tests", pending_test=True, slice_index=slice_index)
@@ -1139,13 +1271,44 @@ def _run_test_loop(
             completed_attempt = attempt
             slice_index += 1
             attempt = 0
+            observed_tests = True
             if checkpoint:
                 checkpoint.update(phase="tests", pending_test=False, slice_index=slice_index,
-                                  repair_attempts=0, repair_validation_pending=False)
+                                  repair_attempts=0, repair_validation_pending=False,
+                                  observed_tests=True)
             repair.commit()
             logger.log("SUCCESS", "Task tests pass", attempt=completed_attempt)
             continue
-        if _test_setup_failure(result, last_failure, plan_filtered=current_group is not None):
+        classification = _classify_test_failure(
+            result, last_failure, plan_filtered=current_group is not None
+        )
+        if classification == "empty":
+            no_pending_edits = not repair.originals and not (
+                checkpoint and checkpoint.data.get("repair_validation_pending")
+            )
+            if current_group is not None and no_pending_edits and (
+                observed_tests or slice_index + 1 < len(groups)
+            ):
+                # The slice named files that declare no tests; blame the plan,
+                # not the app, and never count pending edits as validated. The
+                # last slice cannot be skipped unless an earlier slice actually
+                # passed, so an all-empty plan never reports success.
+                logger.log(
+                    "WARN",
+                    f"Slice {slice_index + 1}/{len(groups)} collected no tests; advancing",
+                    attempt=attempt, command=result["command"],
+                    exit_code=result["exit_code"],
+                )
+                slice_index += 1
+                attempt = 0
+                if checkpoint:
+                    checkpoint.update(
+                        slice_index=slice_index, repair_attempts=0,
+                        phase="tests", pending_test=False,
+                    )
+                continue
+            classification = "runner"
+        if classification == "runner":
             if checkpoint:
                 checkpoint.update(phase="test_blocked", pending_test=True,
                                   last_exit_code=result["exit_code"])
@@ -1174,11 +1337,26 @@ def _run_test_loop(
             logger.log("FAILED", "No relevant application source files were available", attempt=attempt + 1)
             return 1
 
+        if repair_remaining <= 1.0:
+            logger.log(
+                "FAILED",
+                "Repair stage budget is exhausted; resume or use --reset-run",
+                attempt=attempt + 1,
+                error=(
+                    f"Repair model requests used the {repair_budget:.0f}s stage "
+                    f"budget across {attempt} completed attempt(s)."
+                ),
+            )
+            return 1
         try:
+            request_started = time.monotonic()
             response, usage, model_duration, served_model = _request_edit(
                 client, config, task_description, last_failure, candidates,
                 logger=logger, attempt=attempt + 1, project=project_summary(workspace),
-                health=health,
+                health=health, budget_seconds=repair_remaining,
+            )
+            repair_remaining = max(
+                0.0, repair_remaining - (time.monotonic() - request_started)
             )
             input_tokens, output_tokens, cached_tokens = usage
             tokens_used += input_tokens + output_tokens
@@ -1245,6 +1423,12 @@ def _run_test_loop(
                     message = (
                         "Model request hit the hard deadline for every configured model; "
                         "increase MODEL_DEADLINE_SECONDS or pin a working model with --model"
+                    )
+                elif "output cap" in detail or "output-token cap" in detail:
+                    message = (
+                        "Repair output stopped at the output-token cap for every "
+                        "configured model; see the error for the cap reached and "
+                        "reduce hidden reasoning"
                     )
                 else:
                     message = (
@@ -1443,7 +1627,13 @@ def _run_workspace(args: argparse.Namespace, config: AgentConfig, workspace: Pat
             logger.log("FAILED", "Test generation failed", error=str(exc))
             return 1
     repair = _RepairTransaction(workspace, logger, workspace.parent / "repair-backup")
-    repair.restore_saved()
+    repair.restore_saved(
+        pending=bool(
+            checkpoint.data.get("repair_validation_pending")
+            or checkpoint.data.get("rollback_pending")
+            or checkpoint.data.get("pending_edits")
+        )
+    )
     if checkpoint.data.get("rollback_pending"):
         if checkpoint.data.get("repair_validation_pending") and not repair.originals:
             raise _ResumeStateError(

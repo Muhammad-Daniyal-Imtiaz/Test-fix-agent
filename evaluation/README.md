@@ -4,6 +4,20 @@ Archived logs and artifacts from live runs of the test-fix agent. All traces and
 console output are redacted by the agent; `.env` files and API keys are never
 included. `node_modules`, installed dependencies, and task fixtures are excluded.
 
+## `portfolio-run-20261225/` — latest version, default chain then pinned resume
+
+See `portfolio-run-20261225/REPORT.md` for full issue status and limitations.
+
+- Default five-model chain: exit `1` after `738.8s`; GLM and both Gemma
+  endpoints returned `429`, FLINT hit its `449s` share of the 900s budget, and
+  LFM returned an invalid generated test.
+- Resumed with `--model recursive/flint-v1.1:free`: exit `0` in `610.9s`
+  (`1349.7s` total active time), generated
+  `src/app/comp/Header/page.test.jsx`, `0` repairs, `18,979` tokens. Independent
+  `npm test` passed `1/1`; no application source changed; `0` API-key leaks.
+- Files: `REPORT.md`, `trace.jsonl`, `console-default-chain.txt`,
+  `console-pinned-flint.txt`, `checkpoint.json`, `changes/`, `generated-test/`.
+
 ## `portfolio-run-20261223/` — current version, default model chain
 
 Command:

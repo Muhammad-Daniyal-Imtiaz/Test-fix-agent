@@ -10,6 +10,8 @@ from dotenv import dotenv_values, load_dotenv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_MAX_OUTPUT_TOKENS = 32_000
+MAX_OUTPUT_TOKENS_LIMIT = 32_000
 
 
 @dataclass(frozen=True)
@@ -28,7 +30,7 @@ class AgentConfig:
     model_fallbacks: tuple[str, ...] = ()
     model_deadline_seconds: int = 900
     repair_deadline_seconds: int = 300
-    max_output_tokens: int = 4096
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
 
 
 def _int_setting(name: str, default: int, minimum: int = 1) -> int:
@@ -66,9 +68,11 @@ def load_config() -> AgentConfig:
         raise ValueError("ARC_OPENAI_API_MODE must be chat_completions in v1")
 
     primary_model = os.environ["MODEL"].strip()
-    max_output_tokens = _int_setting("MODEL_MAX_OUTPUT_TOKENS", 4096)
-    if max_output_tokens > 32_000:
-        raise ValueError("MODEL_MAX_OUTPUT_TOKENS must be 32000 or less")
+    max_output_tokens = _int_setting("MODEL_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS)
+    if max_output_tokens > MAX_OUTPUT_TOKENS_LIMIT:
+        raise ValueError(
+            f"MODEL_MAX_OUTPUT_TOKENS must be {MAX_OUTPUT_TOKENS_LIMIT} or less"
+        )
     fallbacks = tuple(
         name.strip()
         for name in os.getenv("MODEL_FALLBACKS", "").split(",")

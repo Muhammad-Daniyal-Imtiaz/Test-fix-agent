@@ -39,6 +39,8 @@ class RunCheckpoint:
             "started_at": time.time(),
             "source_fingerprint": directory_fingerprint(source),
             "phase": "copied",
+            "active_seconds": 0.0,
+            "observed_tests": False,
             "bootstrap_install_pending": False,
             "generation_done": False,
             "spec_fingerprint": None,
@@ -66,6 +68,8 @@ class RunCheckpoint:
             data["version"] = CHECKPOINT_VERSION
             data.setdefault("run_id", uuid.uuid4().hex)
             data.setdefault("started_at", time.time())
+            data.setdefault("active_seconds", 0.0)
+            data.setdefault("observed_tests", False)
             data.setdefault("generation_requested", bool(data.get("generation_done")))
             data.setdefault(
                 "repair_validation_pending",

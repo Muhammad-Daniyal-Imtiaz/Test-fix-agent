@@ -66,7 +66,7 @@ def is_test_path(path: str) -> bool:
 
 
 def is_test_file(path: str) -> bool:
-    """Return whether a source path is an actual runnable test file."""
+    """Return whether a source path is a candidate test file by name or location."""
     parsed = Path(path)
     if parsed.suffix.lower() not in SOURCE_SUFFIXES:
         return False
@@ -74,6 +74,42 @@ def is_test_file(path: str) -> bool:
     if any(part.lower() == "__tests__" for part in parsed.parts[:-1]):
         return True
     return any(marker in name for marker in (".test.", ".spec.", "_test.", "_spec."))
+
+
+_TEST_DECL_RE = re.compile(
+    r"(?m)^\s*(?:describe|it|test|bench)(?:\s*\.\s*\w+)*\s*\("
+)
+_EXCLUDED_TEST_DIRS = {"e2e", "test-e2e", "playwright", "cypress"}
+
+
+def declares_tests(root: Path, rel: str) -> bool:
+    """Return whether a file under a test directory actually declares a test.
+
+    A path alone is not enough: __tests__/setup.js and helpers are importable
+    modules, and passing them to a runner filter can collect zero tests.
+    """
+    try:
+        content = (root / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(_TEST_DECL_RE.search(content))
+
+
+def runnable_test_files(root: Path, limit: int = 5000) -> list[str]:
+    """List files a runner would collect real tests from, in stable order."""
+    selected: list[str] = []
+    for path in list_files(root, limit=limit):
+        if not is_test_file(path):
+            continue
+        parts = {part.lower() for part in Path(path).parts}
+        if parts & _EXCLUDED_TEST_DIRS:
+            continue
+        name = Path(path).name.lower()
+        named = any(marker in name for marker in (".test.", ".spec.", "_test.", "_spec."))
+        if not named and not declares_tests(root, path):
+            continue
+        selected.append(path)
+    return selected
 
 
 _NON_APP_NAME_RE = re.compile(
